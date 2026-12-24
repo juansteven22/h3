@@ -1,0 +1,7 @@
+build/
+assets_test/
+android_test/
+dist/
+__pycache__/
+tools/vendor/
+upstream/opence/

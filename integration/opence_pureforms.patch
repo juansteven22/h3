@@ -1,0 +1,1996 @@
+diff --git a/source/ai/actors.c b/source/ai/actors.c
+--- a/source/ai/actors.c
++++ b/source/ai/actors.c
+@@ -280,6 +280,7 @@
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
+ #include "actors.h"
+@@ -4153,6 +4154,9 @@
+ 	control_data.grenade_index = NONE;
+ 	control_data.zoom_level = NONE;
+ 
++	/* port: steer registered surface routes before the unit receives this control. */
++	flood_pureform_control(actor_index, &control_data);
++
+ 	if (!actor->state.flying)
+ 	{
+ 		match_vassert(
+@@ -4294,6 +4298,8 @@
+ 		else if (actor->state.mode > _actor_mode_braindead)
+ 		{
+ 			actor_update(iterator.index);
++			/* port: commit a registered morph after the actor update releases its unit. */
++			flood_pureform_actor_tick(iterator.index);
+ 		}
+ 	}
+ 
+diff --git a/source/units/units.c b/source/units/units.c
+--- a/source/units/units.c
++++ b/source/units/units.c
+@@ -643,6 +643,7 @@
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "infection.h" /* port: port/linux/game/infection.c */
+ #include "units.h"
+@@ -10262,6 +10263,11 @@
+ 	struct animation_state *animation)
+ {
+ 	long sound_index;
++	/* port: keep the completed clip identity even if its updater clears the state. */
++	struct unit_datum *flood_unit = unit_get(unit_index);
++	long flood_graph = animation_graph_index;
++	short flood_animation = animation->index;
++	boolean flood_base_animation = animation == &flood_unit->object.animation.state;
+ 	short result = animation_update_internal(
+ 		1,
+ 		animation_graph_index,
+@@ -10278,6 +10284,11 @@
+ 			global_forward3d,
+ 			1.f);
+ 	}
++
++	/* port: queue only; deleting a body inside its animation update would invalidate its caller. */
++	if (result == 2 && flood_base_animation &&
++		flood_unit->unit.animation.state == _unit_state_user_animation)
++		flood_pureform_animation_finished(unit_index, flood_graph, flood_animation);
+ 
+ 	return result;
+ }
+diff --git a/source/ai/ai.c b/source/ai/ai.c
+--- a/source/ai/ai.c
++++ b/source/ai/ai.c
+@@ -200,6 +200,7 @@
+ #define REAL_MATH_EXTERNAL_POINT_FROM_LINE3D
+ #define REAL_MATH_EXTERNAL_NORMALIZE3D
+ #define COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "cseries/errors.h"
+ #include "cseries/profile.h"
+@@ -531,6 +532,8 @@
+ void ai_dispose_from_old_map(
+ 	void)
+ {
++	/* port: sidecar references belong to this map only. */
++	flood_pureform_reset();
+ 	ai_communication_dispose_from_old_map();
+ 	ai_script_dispose_from_old_map();
+ 	encounters_dispose_from_old_map();
+@@ -1897,6 +1900,8 @@
+ void ai_initialize_for_new_map(
+ 	void)
+ {
++	/* port: sidecar references belong to this map only. */
++	flood_pureform_reset();
+ 	csmemset(ai_globals, 0, sizeof(struct ai_globals));
+ 
+ 	ai_globals->ai_active = TRUE;
+diff --git "a/source/saved games/game_state.c" "b/source/saved games/game_state.c"
+--- "a/source/saved games/game_state.c"
++++ "b/source/saved games/game_state.c"
+@@ -94,6 +94,7 @@
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "dualsense_game.h" /* port: port/linux/game/dualsense_game.c */
+ #include "cseries_windows.h"
+@@ -266,6 +267,9 @@
+ 	game_state_before_load_proc *proc = before_load_procs;
+ 	long i;
+ 
++	/* port: discard pending bodies and animation events before restoring actor handles. */
++	flood_pureform_reset();
++
+ 	for (i =NUMBEROF(before_load_procs); i>0; i--, proc++)
+ 	{
+ 		(*proc)();
+diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_pureform.c
+@@ -0,0 +1,691 @@
++/*
++FLOOD_PUREFORM.C
++
++Explicitly registered pureform actors: animation completion queues a body
++change, and the change runs after the actor's update has returned.
++*/
++#include "cseries/cseries.h"
++#include "ai/actors.h"
++#include "ai/actor_definitions.h"
++#include "ai/actor_types.h"
++#include "ai/encounters.h"
++#include "ai/props.h"
++#include "cache/cache_files.h"
++#include "game/game.h"
++#include "models/model_animation_definitions.h"
++#include "objects/objects.h"
++#include "physics/collisions.h"
++#include "tag_files/tag_groups.h"
++#include "units/bipeds.h"
++#include "units/biped_definitions.h"
++#include "units/unit_control_data.h"
++#include "flood_pureform.h"
++#include "flood_test_profile.h"
++
++#define FLOOD_BINDING_COUNT 32
++
++struct flood_binding {
++    int enabled;
++    long actor_index;
++    long unit_index;
++    int form;
++    int target_form;
++    int phase;
++    int completed;
++    int delay_ticks;
++    int last_error;
++    long graph_index;
++    short animation_index;
++    int sampled;
++    long sample_tick;
++    struct pf_damage_state damage_state;
++    struct pf_morph_state intent;
++    struct pf_path navigation_path;
++    int navigation_ready;
++    long navigation_tick;
++    long navigation_unit;
++    int navigation_intent;
++    struct flood_pureform_config config;
++};
++
++static struct flood_binding bindings[FLOOD_BINDING_COUNT];
++static long last_tick;
++
++static struct flood_binding *binding_get(long actor_index)
++{
++    int i;
++    for (i = 0; i < FLOOD_BINDING_COUNT; ++i)
++        if (bindings[i].enabled && bindings[i].actor_index == actor_index)
++            return &bindings[i];
++    return NULL;
++}
++
++static int form_get(const struct flood_binding *binding, long variant_index)
++{
++    int i;
++    for (i = 0; i < 3; ++i)
++        if (binding->config.variants[i] == variant_index)
++            return i;
++    return PF_NONE;
++}
++
++static struct biped_datum *live_body(long actor_index, long expected_unit)
++{
++    struct actor_datum *actor;
++    struct biped_datum *body;
++    actor = actor_try_and_get(actor_index);
++    if (!actor || actor->meta.swarm || actor->meta.unit_index != expected_unit)
++        return NULL;
++    body = biped_try_and_get(expected_unit);
++    if (!body || body->unit.actor_index != actor_index || body->unit.player_index != NONE ||
++        body->object.parent_object_index != NONE || TEST_FLAG(body->object.damage_flags, _object_dead_bit))
++        return NULL;
++    return body;
++}
++
++static int clip_valid(long unit_index, long graph_index, const char *name)
++{
++    struct animation_graph *graph;
++    struct animation *animation;
++    short animation_index;
++    short node_count;
++    long i;
++    if (graph_index == NONE || !name[0] || !memchr(name, 0, 32))
++        return FALSE;
++    graph = animation_graph_definition_get(graph_index);
++    animation_index = animation_graph_get_animation_by_name(graph_index, name);
++    if (animation_index == NONE)
++        return FALSE;
++    node_count = unit_animation_model_node_count(unit_index);
++    animation = unit_animation_get_fitting(graph, animation_index, node_count);
++    if (!animation || animation->type != _animation_base || animation->frame_count < 1)
++        return FALSE;
++    /* (unit_start_user_animation can select a permutation instead of the named base) */
++    for (i = 0; i < graph->animations.count; ++i)
++    {
++        animation = TAG_BLOCK_GET_ELEMENT(&graph->animations, i, struct animation);
++        if (animation->runtime_parent_animation_index == animation_index &&
++            (!unit_animation_get_fitting(graph, (short)i, node_count) ||
++             animation->type != _animation_base || animation->frame_count < 1))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static void record_animation(struct flood_binding *binding)
++{
++    struct biped_datum *body;
++    body = biped_get(binding->unit_index);
++    binding->graph_index = body->object.animation.animation_graph_index;
++    binding->animation_index = body->object.animation.state.index;
++    binding->completed = FALSE;
++}
++
++int flood_pureform_bind(long actor_index, const struct flood_pureform_config *config)
++{
++    struct actor_datum *actor;
++    struct biped_datum *body;
++    struct flood_binding *binding;
++    struct actor_variant_definition *variant;
++    struct actor_definition *definition;
++    int form;
++    int i;
++    int j;
++    if (!config || game_connection() != _game_connection_local || binding_get(actor_index))
++        return FALSE;
++    if (config->surface_navigation.enabled &&
++        (config->path_query || !flood_surface_settings_valid(&config->surface_navigation)))
++        return FALSE;
++    if ((config->automatic_distance_damage || config->automatic_stalker_damage) &&
++        (config->damage_target_policy < FLOOD_DAMAGE_TARGET_PLAYER ||
++         config->damage_target_policy > FLOOD_DAMAGE_TARGET_ENEMY))
++        return FALSE;
++    if (config->automatic_distance_damage &&
++         !(config->distance_damage.distance_threshold >= 0.0f &&
++           config->distance_damage.distance_threshold <= REAL_MAX &&
++           config->distance_damage.sustain_threshold >= 0.0f &&
++           config->distance_damage.sustain_threshold <= REAL_MAX &&
++           config->distance_damage.morph_seconds >= 0.0f &&
++           config->distance_damage.morph_seconds <= 32766.0f / TICKS_PER_SECOND &&
++           config->distance_damage.reset_seconds >= 0.0f &&
++           config->distance_damage.reset_seconds <= 32766.0f / TICKS_PER_SECOND))
++        return FALSE;
++    if (config->automatic_ranged_proximity &&
++        !(config->proximity_threshold >= -REAL_MAX && config->proximity_threshold <= REAL_MAX))
++        return FALSE;
++    if (config->automatic_stalker_damage &&
++        !(config->stalker_damage_threshold >= 0.0f && config->stalker_damage_threshold <= REAL_MAX &&
++          config->stalker_morph_distance >= 0.0f && config->stalker_morph_distance <= REAL_MAX))
++        return FALSE;
++    actor = actor_try_and_get(actor_index);
++    if (!actor)
++        return FALSE;
++    body = live_body(actor_index, actor->meta.unit_index);
++    if (!body || TEST_FLAG(body->object.flags, _object_movie_star_bit))
++        return FALSE;
++    form = PF_NONE;
++    for (i = 0; i < 3; ++i)
++    {
++        if (config->variants[i] == NONE || config->animation_graphs[i] == NONE ||
++            config->morph_delay_ticks[i] < 0 || config->morph_delay_ticks[i] > 32767)
++            return FALSE;
++        if (tag_get_group_tag(config->variants[i]) != ACTOR_VARIANT_DEFINITION_TAG ||
++            tag_get_group_tag(config->animation_graphs[i]) != ANIMATION_GRAPH_TAG)
++            return FALSE;
++        variant = actor_variant_definition_get(config->variants[i]);
++        if (variant->actor_reference.index == NONE)
++            return FALSE;
++        definition = actor_definition_get(variant->actor_reference.index);
++        if (variant->unit_reference.index == NONE ||
++            tag_get_group_tag(variant->unit_reference.index) != BIPED_DEFINITION_TAG ||
++            !VALID_INDEX(definition->type, NUMBER_OF_ACTOR_TYPES) ||
++            TEST_FLAG(definition->flags, _actor_definition_swarm_actor_bit))
++            return FALSE;
++        if (config->variants[i] == actor->meta.variant_definition_index)
++            form = i;
++        for (j = i + 1; j < 3; ++j)
++            if (config->variants[i] == config->variants[j])
++                return FALSE;
++    }
++    if (form == PF_NONE)
++        return FALSE;
++    for (i = 0; i < 3; ++i)
++        if (i != form &&
++            (!clip_valid(actor->meta.unit_index, config->animation_graphs[form], config->exit_clips[form][i]) ||
++             !clip_valid(actor->meta.unit_index, config->animation_graphs[form], config->arrival_clips[i][form])))
++            return FALSE;
++    binding = NULL;
++    for (i = 0; i < FLOOD_BINDING_COUNT; ++i)
++        if (!bindings[i].enabled)
++        {
++            binding = &bindings[i];
++            break;
++        }
++    if (!binding)
++        return FALSE;
++    memset(binding, 0, sizeof(*binding));
++    binding->config = *config;
++    binding->actor_index = actor_index;
++    binding->unit_index = actor->meta.unit_index;
++    binding->form = form;
++    binding->target_form = PF_NONE;
++    pf_clear_pending_form(&binding->intent);
++    binding->intent.desired_form = form;
++    binding->phase = FLOOD_READY;
++    binding->enabled = TRUE;
++    last_tick = game_time_get();
++    return TRUE;
++}
++
++static int body_motor(const struct biped_datum *body)
++{
++    return TEST_FLAG(body->biped.flags, _biped_airborne_bit) ? PF_AIRBORNE :
++        (body->biped.support_surface_index != NONE && body->biped.ground_plane.n.k <= 0.71f ? PF_CLIMB : PF_GROUND);
++}
++
++static int morph_allowed(struct flood_binding *binding, int target_form, int force, int consume_intent)
++{
++    struct biped_datum *body;
++    struct pf_gate gate;
++    if (!binding || target_form < 0 || target_form >= 3 || target_form == binding->form ||
++        binding->phase != FLOOD_READY || game_connection() != _game_connection_local)
++        return FALSE;
++    body = live_body(binding->actor_index, binding->unit_index);
++    if (!body || unit_is_playing_custom_animation(binding->unit_index))
++        return FALSE;
++    memset(&gate, 0, sizeof(gate));
++    gate.delay_ticks = binding->delay_ticks;
++    gate.unit_present = TRUE;
++    gate.pending_form = consume_intent ? PF_NONE : binding->intent.pending_form;
++    gate.inhibited_forms = binding->config.inhibited_forms;
++    gate.current_form = binding->form;
++    gate.motor_program = body_motor(body);
++    return pf_allowed_to_morph(&gate, force, target_form);
++}
++
++static int request_morph(struct flood_binding *binding, int target_form, int force, int consume_intent)
++{
++    if (!morph_allowed(binding, target_form, force, consume_intent) ||
++        !clip_valid(binding->unit_index, binding->config.animation_graphs[binding->form],
++            binding->config.exit_clips[binding->form][target_form]))
++        return FALSE;
++    if (!unit_start_user_animation(binding->unit_index, binding->config.animation_graphs[binding->form],
++        binding->config.exit_clips[binding->form][target_form], TRUE))
++        return FALSE;
++    binding->target_form = target_form;
++    binding->phase = FLOOD_EXITING;
++    binding->last_error = FLOOD_NO_ERROR;
++    record_animation(binding);
++    return TRUE;
++}
++
++int flood_pureform_request(long actor_index, int target_form, int force)
++{
++    return request_morph(binding_get(actor_index), target_form, force, FALSE);
++}
++
++int flood_pureform_pending(long actor_index)
++{
++    struct flood_binding *binding;
++    binding = binding_get(actor_index);
++    return binding ? binding->intent.pending_form : PF_NONE;
++}
++
++static int read_body(void *world, int actor_index, struct pf_body *out)
++{
++    struct flood_binding *binding;
++    struct biped_datum *body;
++    struct actor_datum *actor;
++    real_point3d position;
++    binding = world;
++    body = live_body(actor_index, binding->unit_index);
++    if (!body)
++        return FALSE;
++    actor = actor_get(actor_index);
++    out->form = form_get(binding, actor->meta.variant_definition_index);
++    if (out->form == PF_NONE)
++        return FALSE;
++    out->actor = actor_index;
++    out->unit = binding->unit_index;
++    out->alive = TRUE;
++    out->motor_program = PF_GROUND;
++    object_get_origin(binding->unit_index, &position);
++    out->position.x = position.x; out->position.y = position.y; out->position.z = position.z;
++    out->forward.x = body->object.forward.i; out->forward.y = body->object.forward.j; out->forward.z = body->object.forward.k;
++    out->up.x = body->object.up.i; out->up.y = body->object.up.j; out->up.z = body->object.up.k;
++    out->support_normal.x = body->biped.ground_plane.n.i;
++    out->support_normal.y = body->biped.ground_plane.n.j;
++    out->support_normal.z = body->biped.ground_plane.n.k;
++    return TRUE;
++}
++
++static int spawn_body(void *world, int variant_index, const struct pf_body *old_body, int *new_unit)
++{
++    struct actor_variant_definition *variant;
++    struct biped_definition *definition;
++    struct object_placement_data placement;
++    struct collision_result collision;
++    struct biped_datum *source;
++    real_point3d base;
++    real_vector3d zero;
++    real radius;
++    (void)world;
++    variant = actor_variant_definition_get(variant_index);
++    definition = biped_definition_get(variant->unit_reference.index);
++    source = biped_try_and_get(old_body->unit);
++    if (!source || !(definition->biped.collision_radius > _real_epsilon))
++        return FALSE;
++    object_placement_data_new(&placement, variant->unit_reference.index, NONE);
++    placement.position.x = old_body->position.x;
++    placement.position.y = old_body->position.y;
++    placement.position.z = old_body->position.z;
++    placement.forward.i = old_body->forward.x; placement.forward.j = old_body->forward.y; placement.forward.k = old_body->forward.z;
++    placement.up.i = old_body->up.x; placement.up.j = old_body->up.y; placement.up.k = old_body->up.z;
++    placement.owner_team_index = source->object.owner_team_index;
++    base = placement.position;
++    /* (an ordinary AI biped's physics pill is a sphere; see biped_get_physics_pill) */
++    if (!TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit))
++        base.z += definition->biped.collision_radius;
++    memset(&zero, 0, sizeof(zero));
++    radius = definition->biped.collision_radius - _real_epsilon;
++    if (collision_test_pill(_collision_test_for_bipeds_living_flags, &base, &zero, radius, old_body->unit, &collision))
++        return FALSE;
++    *new_unit = object_new(&placement);
++    if (*new_unit == NONE)
++        return FALSE;
++    actor_customize_unit(variant_index, *new_unit);
++    return TRUE;
++}
++
++static int prepare_body(void *world, int new_unit, const struct pf_body *old_body)
++{
++    struct flood_binding *binding;
++    struct biped_datum *source;
++    struct biped_datum *destination;
++    struct biped_definition *destination_definition;
++    binding = world;
++    source = live_body(old_body->actor, old_body->unit);
++    destination = biped_try_and_get(new_unit);
++    if (!source || !destination || destination->unit.actor_index != NONE ||
++        destination->unit.swarm_actor_index != NONE ||
++        !clip_valid(new_unit, binding->config.animation_graphs[binding->target_form],
++            binding->config.arrival_clips[binding->form][binding->target_form]))
++        return FALSE;
++    destination_definition = biped_definition_get(destination->definition_index);
++    if (source->biped.support_surface_index != NONE && source->biped.ground_plane.n.k <= 0.71f &&
++        !TEST_FLAG(destination_definition->biped.flags, _biped_climbs_anything_bit))
++        return FALSE;
++    destination->biped.ground_plane = source->biped.ground_plane;
++    destination->biped.support_surface_index = source->biped.support_surface_index;
++    return TRUE;
++}
++
++static int attach_body(void *world, int actor_index, int expected_unit, int new_unit)
++{
++    struct flood_binding *binding;
++    struct actor_datum *actor;
++    struct actor_variant_definition *variant;
++    struct actor_definition *definition;
++    struct biped_datum *destination;
++    boolean was_leader;
++    binding = world;
++    if (!live_body(actor_index, expected_unit))
++        return FALSE;
++    destination = biped_try_and_get(new_unit);
++    if (!destination || destination->unit.actor_index != NONE || destination->unit.swarm_actor_index != NONE)
++        return FALSE;
++    actor = actor_get(actor_index);
++    variant = actor_variant_definition_get(binding->config.variants[binding->target_form]);
++    definition = actor_definition_get(variant->actor_reference.index);
++    was_leader = actor->meta.unique_leader;
++    actor_action_change(actor_index, _actor_action_none, NULL);
++    actor->meta.variant_definition_index = binding->config.variants[binding->target_form];
++    actor->meta.definition_index = variant->actor_reference.index;
++    actor->meta.type = definition->type;
++    actor->state.flying = TEST_FLAG(definition->flags, _actor_definition_flying_bit);
++    actor_attach_unit(actor_index, new_unit);
++    /* (rank belongs to the actor even if the new body uses another shader permutation) */
++    if (actor->meta.unique_leader != was_leader)
++    {
++        if (actor->meta.encounter_index != NONE)
++            encounter_get(actor->meta.encounter_index)->unique_leader_count += was_leader ? 1 : -1;
++        actor->meta.unique_leader = was_leader;
++    }
++    return TRUE;
++}
++
++static void discard_body(void *world, int unit_index)
++{
++    (void)world;
++    object_delete(unit_index);
++}
++
++void flood_pureform_animation_finished(long unit_index, long graph_index, short animation_index)
++{
++    int i;
++    for (i = 0; i < FLOOD_BINDING_COUNT; ++i)
++        if (bindings[i].enabled && bindings[i].unit_index == unit_index &&
++            bindings[i].phase != FLOOD_READY && bindings[i].graph_index == graph_index &&
++            bindings[i].animation_index == animation_index)
++            bindings[i].completed = TRUE;
++}
++
++static int submit_damage_morph(void *world, int form, int force, int immediate)
++{
++    struct flood_binding *binding;
++    (void)immediate;
++    binding = world;
++    return flood_pureform_request(binding->actor_index, form, force);
++}
++
++static void automatic_damage_tick(struct flood_binding *binding, struct actor_datum *actor)
++{
++    struct prop_datum *prop;
++    struct unit_datum *target;
++    struct pf_damage_input input;
++    if (!binding->config.automatic_distance_damage || binding->form != PF_TANK)
++        return;
++    memset(&input, 0, sizeof(input));
++    input.properties_present = TRUE;
++    input.current_form = binding->form;
++    input.ticks_per_second = TICKS_PER_SECOND;
++    input.animation_busy = binding->phase != FLOOD_READY || unit_is_playing_custom_animation(binding->unit_index);
++    input.ranged_morph_allowed = binding->delay_ticks == 0 &&
++        !(binding->config.inhibited_forms & (1u << PF_RANGED));
++    input.melee_layer_executing = actor->state.action == _actor_action_charge;
++    prop = prop_try_and_get(actor->target.target_prop_index);
++    if (prop && prop->owner_actor_index == binding->actor_index)
++    {
++        target = unit_try_and_get(prop->unit_index);
++        if (target && prop->dead_ticks == 0 && !TEST_FLAG(target->object.damage_flags, _object_dead_bit))
++        {
++            input.target_present = TRUE;
++            input.target_flag = binding->config.damage_target_policy == FLOOD_DAMAGE_TARGET_PLAYER ?
++                target->unit.player_index != NONE : prop->enemy;
++            input.target_distance = distance3d(&actor->input.position.body_position, &prop->body_position);
++            /* (the H3 stimulus number is mapped to CE's per-target damage signal, not to visibility) */
++            input.target_stimulus = prop->currently_damaging_me ? 3 : 0;
++        }
++    }
++    pf_tank_distance_damage_update(&binding->config.distance_damage, &binding->damage_state,
++        &input, submit_damage_morph, binding);
++}
++
++static int valid_target(struct flood_binding *binding, struct prop_datum *prop, int damage_policy)
++{
++    struct unit_datum *unit;
++    if (!prop || prop->owner_actor_index != binding->actor_index || prop->dead_ticks != 0)
++        return FALSE;
++    unit = unit_try_and_get(prop->unit_index);
++    if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
++        return FALSE;
++    return !damage_policy || (binding->config.damage_target_policy == FLOOD_DAMAGE_TARGET_PLAYER ?
++        unit->unit.player_index != NONE : prop->enemy);
++}
++
++static void automatic_form_decision(struct flood_binding *binding, struct actor_datum *actor)
++{
++    struct prop_datum *prop;
++    struct prop_iterator iterator;
++    int form;
++    if (binding->phase != FLOOD_READY || binding->intent.pending_form != PF_NONE)
++        return;
++    if (binding->form == PF_RANGED && binding->config.automatic_ranged_proximity)
++    {
++        prop = prop_try_and_get(actor->target.target_prop_index);
++        if (!valid_target(binding, prop, FALSE))
++            return;
++        form = pf_ranged_proximity_form(TRUE, binding->config.proximity_threshold, TRUE,
++            distance3d(&actor->input.position.body_position, &prop->body_position),
++            unit_is_playing_custom_animation(binding->unit_index),
++            morph_allowed(binding, PF_TANK, FALSE, FALSE), morph_allowed(binding, PF_STALKER, FALSE, FALSE));
++        if (form != PF_NONE && request_morph(binding, form, form == PF_TANK, FALSE) &&
++            form == PF_STALKER && !(binding->config.inhibited_forms & (1u << PF_TANK)))
++            pf_set_pending_form(&binding->intent, PF_TANK, TRUE, 0, FALSE);
++    }
++    else if (binding->form == PF_STALKER && binding->config.automatic_stalker_damage &&
++        actor->input.recent_body_damage > binding->config.stalker_damage_threshold)
++    {
++        /* (H1 recent_body_damage is an explicit adaptation, not verified H3 damage units) */
++        prop_iterator_new(&iterator, binding->actor_index);
++        while ((prop = prop_iterator_next(&iterator)) != NULL)
++            if (prop->currently_damaging_me && valid_target(binding, prop, TRUE))
++            {
++                form = pf_stalker_damage_form(actor->input.recent_body_damage,
++                    binding->config.stalker_damage_threshold, TRUE,
++                    distance3d(&actor->input.position.body_position, &prop->body_position),
++                    binding->config.stalker_morph_distance);
++                if (morph_allowed(binding, form, FALSE, FALSE))
++                    pf_set_pending_form(&binding->intent, form, TRUE, 0, FALSE);
++                break;
++            }
++    }
++}
++
++static void pending_form_tick(struct flood_binding *binding)
++{
++    struct pf_path path;
++    struct pf_morph_request request;
++    struct biped_datum *body;
++    struct actor_datum *actor;
++    if (binding->phase != FLOOD_READY || binding->delay_ticks > 0 ||
++        binding->intent.pending_form == PF_NONE)
++        return;
++    memset(&path, 0, sizeof(path));
++    if (binding->config.surface_navigation.enabled)
++    {
++        if (!binding->navigation_ready || binding->navigation_tick != game_time_get() ||
++            binding->navigation_unit != binding->unit_index ||
++            binding->navigation_intent != binding->intent.pending_form)
++            return;
++        path = binding->navigation_path;
++    }
++    else
++    {
++        if (!binding->config.path_query ||
++            !binding->config.path_query(binding->actor_index, binding->unit_index, binding->form,
++                binding->intent.pending_form, &path, binding->config.path_context))
++            return;
++    }
++    /* (never infer arrival or reuse evidence for a previous body; motor comes from H1) */
++    body = live_body(binding->actor_index, binding->unit_index);
++    actor = actor_try_and_get(binding->actor_index);
++    if (!binding->enabled || !body || !actor ||
++        form_get(binding, actor->meta.variant_definition_index) != binding->form ||
++        !(path.distance >= 0.0f && path.distance <= REAL_MAX))
++        return;
++    path.motor_program = body_motor(body);
++    if (pf_morph_perform(binding->form, &binding->intent, &path, &request) &&
++        request_morph(binding, request.form, request.force, TRUE) &&
++        request.form == binding->intent.pending_form)
++        pf_clear_pending_form(&binding->intent);
++}
++
++void flood_pureform_control(long actor_index, struct unit_control_data *control)
++{
++    struct flood_binding *binding;
++    struct biped_datum *body;
++    struct actor_datum *actor;
++    int target;
++    if (!control || game_connection() != _game_connection_local)
++        return;
++    if (game_time_get() < last_tick)
++    {
++        flood_pureform_reset();
++        return;
++    }
++    binding = binding_get(actor_index);
++    if (!binding || !binding->config.surface_navigation.enabled)
++        return;
++    binding->navigation_ready = FALSE;
++    target = binding->intent.pending_form;
++    if (target == PF_NONE)
++        return;
++    body = live_body(actor_index, binding->unit_index);
++    actor = actor_try_and_get(actor_index);
++    if (!body || !actor || form_get(binding, actor->meta.variant_definition_index) != binding->form)
++        return;
++    control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++    if (binding->phase != FLOOD_READY || binding->delay_ticks > 0)
++        return;
++    binding->navigation_ready = flood_surface_navigate(actor_index, binding->unit_index,
++        target, binding->config.variants[target], &binding->config.surface_navigation,
++        &binding->navigation_path, control);
++    binding->navigation_tick = game_time_get();
++    binding->navigation_unit = binding->unit_index;
++    binding->navigation_intent = target;
++}
++
++static void automatic_tick(struct flood_binding *binding, struct actor_datum *actor, long tick)
++{
++    if (binding->sampled && binding->sample_tick == tick)
++        return;
++    binding->sampled = TRUE;
++    binding->sample_tick = tick;
++    if (binding->delay_ticks > 0)
++        --binding->delay_ticks;
++    automatic_damage_tick(binding, actor);
++    automatic_form_decision(binding, actor);
++    pending_form_tick(binding);
++}
++
++void flood_pureform_actor_tick(long actor_index)
++{
++    struct flood_binding *binding;
++    struct biped_datum *body;
++    struct actor_datum *actor;
++    struct pf_body_ops ops;
++    long now;
++    int previous_form;
++    int result;
++    if (game_connection() != _game_connection_local)
++        return;
++    binding = binding_get(actor_index);
++    if (!binding && flood_test_profile_try_bind(actor_index))
++        binding = binding_get(actor_index);
++    if (!binding)
++        return;
++    now = game_time_get();
++    if (now < last_tick)
++    {
++        flood_pureform_reset();
++        return;
++    }
++    last_tick = now;
++    body = live_body(actor_index, binding->unit_index);
++    actor = actor_try_and_get(actor_index);
++    if (!body || !actor || form_get(binding, actor->meta.variant_definition_index) != binding->form)
++    {
++        binding->enabled = FALSE;
++        return;
++    }
++    automatic_tick(binding, actor, now);
++    if (binding->phase == FLOOD_READY)
++        return;
++    if (!binding->completed)
++    {
++        if (!unit_is_playing_custom_animation(binding->unit_index) ||
++            body->object.animation.animation_graph_index != binding->graph_index ||
++            body->object.animation.state.index != binding->animation_index)
++        {
++            binding->phase = FLOOD_READY;
++            binding->target_form = PF_NONE;
++            binding->last_error = FLOOD_ANIMATION_INTERRUPTED;
++        }
++        return;
++    }
++    binding->completed = FALSE;
++    if (binding->phase == FLOOD_ARRIVING)
++    {
++        binding->phase = FLOOD_READY;
++        return;
++    }
++    ops.read = read_body;
++    ops.spawn = spawn_body;
++    ops.prepare = prepare_body;
++    ops.attach = attach_body;
++    ops.discard = discard_body;
++    previous_form = binding->form;
++    result = pf_replace_body(actor_index, binding->target_form,
++        binding->config.variants[binding->target_form], &ops, binding);
++    binding->last_error = result == PF_HANDOVER_OK ? FLOOD_NO_ERROR : result;
++    binding->phase = FLOOD_READY;
++    if (result != PF_HANDOVER_OK)
++    {
++        binding->target_form = PF_NONE;
++        return;
++    }
++    actor = actor_get(actor_index);
++    binding->unit_index = actor->meta.unit_index;
++    binding->form = binding->target_form;
++    binding->target_form = PF_NONE;
++    binding->delay_ticks = binding->config.morph_delay_ticks[binding->form];
++    if (!unit_start_user_animation(binding->unit_index, binding->config.animation_graphs[binding->form],
++        binding->config.arrival_clips[previous_form][binding->form], TRUE))
++    {
++        binding->last_error = FLOOD_ARRIVAL_FAILED;
++        return;
++    }
++    binding->phase = FLOOD_ARRIVING;
++    record_animation(binding);
++}
++
++int flood_pureform_status(long actor_index, int *form, int *error)
++{
++    struct flood_binding *binding;
++    binding = binding_get(actor_index);
++    if (!binding)
++        return FLOOD_UNBOUND;
++    if (form)
++        *form = binding->form;
++    if (error)
++        *error = binding->last_error;
++    return binding->phase;
++}
++
++void flood_pureform_reset(void)
++{
++    memset(bindings, 0, sizeof(bindings));
++    flood_test_profile_reset();
++    last_tick = 0;
++}
+diff --git a/port/linux/game/flood_pureform.h b/port/linux/game/flood_pureform.h
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_pureform.h
+@@ -0,0 +1,61 @@
++#ifndef FLOOD_PUREFORM_OPENCE_H
++#define FLOOD_PUREFORM_OPENCE_H
++
++#include "pureform.h"
++#include "flood_surface_navigation.h"
++
++enum flood_damage_target_policy {
++    FLOOD_DAMAGE_TARGET_UNSPECIFIED = 0,
++    FLOOD_DAMAGE_TARGET_PLAYER = 1,
++    FLOOD_DAMAGE_TARGET_ENEMY = 2
++};
++
++/* (query fresh navigation evidence for this actor/body/intent; do not mutate the
++    engine or retain the output pointer. Missing evidence leaves the intent waiting.) */
++typedef int (*flood_pureform_path_query)(long actor_index, long unit_index,
++    int current_form, int pending_form, struct pf_path *out, void *context);
++
++/* (these are already-loaded tag references, not paths or serialized Halo 3 offsets) */
++struct flood_pureform_config {
++    long variants[3];
++    long animation_graphs[3];
++    char exit_clips[3][3][32];
++    char arrival_clips[3][3][32];
++    int morph_delay_ticks[3];
++    unsigned int inhibited_forms;
++    int automatic_distance_damage;
++    int damage_target_policy;
++    struct pf_damage_properties distance_damage;
++    int automatic_ranged_proximity;
++    float proximity_threshold;
++    int automatic_stalker_damage;
++    float stalker_damage_threshold;
++    float stalker_morph_distance;
++    flood_pureform_path_query path_query;
++    void *path_context;
++    struct flood_surface_settings surface_navigation;
++};
++
++enum flood_pureform_phase {
++    FLOOD_UNBOUND = 0,
++    FLOOD_READY,
++    FLOOD_EXITING,
++    FLOOD_ARRIVING
++};
++
++enum flood_pureform_error {
++    FLOOD_NO_ERROR = 0,
++    FLOOD_ANIMATION_INTERRUPTED = -10,
++    FLOOD_ARRIVAL_FAILED = -11
++};
++
++int flood_pureform_bind(long actor_index, const struct flood_pureform_config *config);
++int flood_pureform_request(long actor_index, int target_form, int force);
++int flood_pureform_status(long actor_index, int *form, int *error);
++int flood_pureform_pending(long actor_index);
++void flood_pureform_control(long actor_index, struct unit_control_data *control);
++void flood_pureform_actor_tick(long actor_index);
++void flood_pureform_animation_finished(long unit_index, long graph_index, short animation_index);
++void flood_pureform_reset(void);
++
++#endif
+diff --git a/port/linux/game/flood_surface_navigation.c b/port/linux/game/flood_surface_navigation.c
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_surface_navigation.c
+@@ -0,0 +1,429 @@
++/* Surface navigation authored for the OpenCE adapter. The edge-ring convention,
++   signed plane designators and steering basis follow the pinned OpenCE sources.
++   This is a new bounded planner, not a reconstruction of Halo 3's pathfinder. */
++#include "cseries/cseries.h"
++#include "ai/actors.h"
++#include "ai/actor_definitions.h"
++#include "ai/props.h"
++#include "physics/collision_bsp_definitions.h"
++#include "physics/collisions.h"
++#include "scenario/scenario.h"
++#include "units/bipeds.h"
++#include "units/biped_definitions.h"
++#include "units/unit_control_data.h"
++#include "flood_surface_navigation.h"
++
++#define FLOOD_SURFACE_SEARCH_LIMIT 48
++#define FLOOD_SURFACE_EDGE_LIMIT 8
++
++struct surface_node {
++    long surface;
++    int parent;
++    int closed;
++    real cost;
++    real_plane3d plane;
++    real_point3d center;
++    real_point3d portal;
++};
++
++static int finite_point(const real_point3d *p)
++{
++    return p->x >= -REAL_MAX && p->x <= REAL_MAX && p->y >= -REAL_MAX && p->y <= REAL_MAX &&
++        p->z >= -REAL_MAX && p->z <= REAL_MAX;
++}
++
++int flood_surface_settings_valid(const struct flood_surface_settings *s)
++{
++    return s && s->maximum_distance > 0.0f && s->maximum_distance <= 100.0f &&
++        s->arrival_distance > 0.0f && s->arrival_distance <= 1.0f &&
++        s->clearance_margin > 0.0f && s->clearance_margin <= 0.25f &&
++        s->ranged_min_distance >= 0.0f && s->ranged_min_distance <= s->ranged_max_distance &&
++        s->ranged_max_distance > 0.0f && s->ranged_max_distance <= s->maximum_distance &&
++        s->throttle > 0.0f && s->throttle <= 1.0f;
++}
++
++static int valid_blocks(const struct collision_bsp *bsp)
++{
++    return bsp && bsp->surfaces.address && bsp->edges.address && bsp->vertices.address &&
++        bsp->bsp3d.planes.address && bsp->surfaces.count > 0 && bsp->surfaces.count <= 131072 &&
++        bsp->edges.count > 0 && bsp->edges.count <= 262144 && bsp->vertices.count > 0 &&
++        bsp->vertices.count <= 131072 && bsp->bsp3d.planes.count > 0;
++}
++
++/* Validate the whole polygon ring before using its center or any portal. */
++static int surface_read(const struct collision_bsp *bsp, long index, struct surface_node *node,
++    long *edges, int *edge_count)
++{
++    struct collision_surface *surface;
++    struct collision_edge *edge;
++    struct collision_vertex *vertex;
++    real_plane3d *plane;
++    long cursor;
++    long plane_index;
++    long first_vertex;
++    long previous_vertex;
++    int count;
++    int side;
++    int j;
++    if (!VALID_INDEX(index, bsp->surfaces.count))
++        return FALSE;
++    surface = TAG_BLOCK_GET_ELEMENT(&bsp->surfaces, index, struct collision_surface);
++    /* Breakable and double-sided geometry needs additional state; do not route over it. */
++    if (surface->flags || surface->breakable_surface_index != 255)
++        return FALSE;
++    plane_index = surface->plane_designator & 0x7ffffffful;
++    if (!VALID_INDEX(plane_index, bsp->bsp3d.planes.count))
++        return FALSE;
++    plane = TAG_BLOCK_GET_ELEMENT(&bsp->bsp3d.planes, plane_index, real_plane3d);
++    node->plane = *plane;
++    if (surface->plane_designator & 0x80000000ul)
++    {
++        node->plane.n.i = -plane->n.i; node->plane.n.j = -plane->n.j;
++        node->plane.n.k = -plane->n.k; node->plane.d = -plane->d;
++    }
++    if (!(dot_product3d(&node->plane.n, &node->plane.n) > 0.99f &&
++        dot_product3d(&node->plane.n, &node->plane.n) < 1.01f) ||
++        !(node->plane.d >= -REAL_MAX && node->plane.d <= REAL_MAX))
++        return FALSE;
++    memset(&node->center, 0, sizeof(node->center));
++    cursor = surface->first_edge_index;
++    count = 0;
++    first_vertex = previous_vertex = -1;
++    do
++    {
++        if (count >= FLOOD_SURFACE_EDGE_LIMIT || !VALID_INDEX(cursor, bsp->edges.count))
++            return FALSE;
++        for (j = 0; j < count; ++j)
++            if (edges[j] == cursor)
++                return FALSE;
++        edge = TAG_BLOCK_GET_ELEMENT(&bsp->edges, cursor, struct collision_edge);
++        if (edge->surface_indices[0] == index)
++            side = 0;
++        else if (edge->surface_indices[1] == index)
++            side = 1;
++        else
++            return FALSE;
++        if (!VALID_INDEX(edge->vertex_indices[0], bsp->vertices.count) ||
++            !VALID_INDEX(edge->vertex_indices[1], bsp->vertices.count))
++            return FALSE;
++        if (count && previous_vertex != edge->vertex_indices[side])
++            return FALSE;
++        if (!count)
++            first_vertex = edge->vertex_indices[side];
++        previous_vertex = edge->vertex_indices[1 - side];
++        vertex = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, edge->vertex_indices[side], struct collision_vertex);
++        if (!finite_point(&vertex->point))
++            return FALSE;
++        node->center.x += vertex->point.x / FLOOD_SURFACE_EDGE_LIMIT;
++        node->center.y += vertex->point.y / FLOOD_SURFACE_EDGE_LIMIT;
++        node->center.z += vertex->point.z / FLOOD_SURFACE_EDGE_LIMIT;
++        edges[count++] = cursor;
++        cursor = edge->edge_indices[side];
++    } while (cursor != surface->first_edge_index);
++    if (count < 3 || previous_vertex != first_vertex)
++        return FALSE;
++    node->center.x *= (real)FLOOD_SURFACE_EDGE_LIMIT / count;
++    node->center.y *= (real)FLOOD_SURFACE_EDGE_LIMIT / count;
++    node->center.z *= (real)FLOOD_SURFACE_EDGE_LIMIT / count;
++    if (!finite_point(&node->center))
++        return FALSE;
++    node->surface = index;
++    *edge_count = count;
++    return TRUE;
++}
++
++static void offset_point(const real_point3d *point, const real_vector3d *normal, real offset, real_point3d *out)
++{
++    out->x = point->x + normal->i * offset;
++    out->y = point->y + normal->j * offset;
++    out->z = point->z + normal->k * offset;
++}
++
++static int segment_clear(long unit, const real_point3d *from, const real_point3d *to, real radius)
++{
++    real_vector3d displacement;
++    struct collision_result hit;
++    vector_from_points3d(from, to, &displacement);
++    return !collision_test_pill(_collision_test_for_bipeds_living_flags, from, &displacement,
++        radius, unit, &hit);
++}
++
++static int firing_position(long unit, const real_point3d *point, const struct prop_datum *target,
++    const struct flood_surface_settings *settings)
++{
++    real distance;
++    real_vector3d sight;
++    struct collision_result hit;
++    if (!target)
++        return FALSE;
++    distance = distance3d(point, &target->body_position);
++    if (!(distance >= settings->ranged_min_distance && distance <= settings->ranged_max_distance))
++        return FALSE;
++    vector_from_points3d(point, &target->body_position, &sight);
++    return !collision_test_vector(_collision_test_for_line_of_sight_flags, point, &sight, unit, &hit) ||
++        hit.object_index == target->unit_index;
++}
++
++static int surface_supported(long unit, const real_point3d *point, const struct surface_node *node, real depth)
++{
++    struct collision_result hit;
++    real_vector3d probe;
++    probe.i = -node->plane.n.i * depth;
++    probe.j = -node->plane.n.j * depth;
++    probe.k = -node->plane.n.k * depth;
++    return collision_test_vector(FLAG(_collision_test_structure_bit), point, &probe, unit, &hit) &&
++        hit.object_index == NONE && hit.surface_index == node->surface;
++}
++
++static int steer(const struct biped_datum *body, const real_point3d *origin,
++    const real_point3d *waypoint, real throttle, struct unit_control_data *control)
++{
++    real_vector3d forward;
++    real_vector3d left;
++    real_vector3d direction;
++    real_vector3d normal;
++    real dot;
++    normal = body->biped.ground_plane.n;
++    forward = body->unit.aiming_vector;
++    cross_product3d(&normal, &forward, &left);
++    if (normalize3d(&left) == 0.0f)
++    {
++        cross_product3d(&normal, global_up3d, &left);
++        if (normalize3d(&left) == 0.0f)
++        {
++            cross_product3d(&normal, global_forward3d, &left);
++            if (normalize3d(&left) == 0.0f)
++                return FALSE;
++        }
++    }
++    cross_product3d(&left, &normal, &forward);
++    normalize3d(&forward);
++    vector_from_points3d(origin, waypoint, &direction);
++    dot = dot_product3d(&direction, &normal);
++    direction.i -= normal.i * dot; direction.j -= normal.j * dot; direction.k -= normal.k * dot;
++    if (normalize3d(&direction) == 0.0f)
++        return FALSE;
++    control->throttle.i = dot_product3d(&direction, &forward) * throttle;
++    control->throttle.j = dot_product3d(&direction, &left) * throttle;
++    if (control->throttle.i > throttle) control->throttle.i = throttle;
++    if (control->throttle.i < -throttle) control->throttle.i = -throttle;
++    if (control->throttle.j > throttle) control->throttle.j = throttle;
++    if (control->throttle.j < -throttle) control->throttle.j = -throttle;
++    control->throttle.k = 0.0f;
++    return TRUE;
++}
++
++int flood_surface_navigate(long actor_index, long unit_index, int pending_form,
++    long destination_variant, const struct flood_surface_settings *settings,
++    struct pf_path *path, struct unit_control_data *control)
++{
++    struct surface_node nodes[FLOOD_SURFACE_SEARCH_LIMIT];
++    struct surface_node candidate;
++    struct actor_datum *actor;
++    struct biped_datum *body;
++    struct biped_definition *definition;
++    struct actor_variant_definition *variant;
++    struct collision_bsp *bsp;
++    struct prop_datum *target;
++    struct unit_datum *target_unit;
++    struct collision_edge *edge;
++    struct collision_vertex *v0;
++    struct collision_vertex *v1;
++    real_point3d origin;
++    real_point3d from;
++    real_point3d to;
++    real_point3d portal;
++    real_point3d waypoint;
++    real_point3d safe_waypoint;
++    real_point3d goal_point;
++    real_point3d destination_center;
++    real_vector3d bisector;
++    real edge_length;
++    real radius;
++    real destination_radius;
++    real offset;
++    real height;
++    real destination_center_shift;
++    real candidate_cost;
++    real best_cost;
++    long ring[FLOOD_SURFACE_EDGE_LIMIT];
++    long candidate_ring[FLOOD_SURFACE_EDGE_LIMIT];
++    long adjacent;
++    int count;
++    int ring_count;
++    int candidate_count;
++    int current;
++    int goal;
++    int next;
++    int side;
++    int i;
++    int j;
++    int known;
++    int destination_climbs;
++    if (!settings || !settings->enabled || !flood_surface_settings_valid(settings) ||
++        !path || !control || pending_form < PF_RANGED || pending_form > PF_TANK)
++        return FALSE;
++    actor = actor_try_and_get(actor_index);
++    body = biped_try_and_get(unit_index);
++    if (!actor || !body || actor->meta.unit_index != unit_index || body->unit.actor_index != actor_index ||
++        body->unit.player_index != NONE || body->object.parent_object_index != NONE ||
++        TEST_FLAG(body->object.damage_flags, _object_dead_bit) ||
++        TEST_FLAG(body->biped.flags, _biped_airborne_bit) || unit_is_playing_custom_animation(unit_index))
++        return FALSE;
++    definition = biped_definition_get(body->definition_index);
++    if (!TEST_FLAG(definition->biped.flags, _biped_climbs_anything_bit))
++        return FALSE;
++    radius = definition->biped.collision_radius;
++    destination_center_shift = TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit) ? 0.0f : -radius;
++    variant = actor_variant_definition_get(destination_variant);
++    definition = biped_definition_get(variant->unit_reference.index);
++    destination_climbs = TEST_FLAG(definition->biped.flags, _biped_climbs_anything_bit);
++    destination_radius = definition->biped.collision_radius;
++    if (!TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit))
++        destination_center_shift += destination_radius;
++    if (!(radius > 0.0f && radius <= 2.0f && destination_radius > 0.0f && destination_radius <= 2.0f))
++        return FALSE;
++    offset = radius + settings->clearance_margin;
++    bsp = global_collision_bsp_get();
++    if (!valid_blocks(bsp))
++        return FALSE;
++    memset(nodes, 0, sizeof(nodes));
++    if (!surface_read(bsp, body->biped.support_surface_index, &nodes[0], ring, &ring_count) ||
++        dot_product3d(&nodes[0].plane.n, &body->biped.ground_plane.n) < 0.99f)
++        return FALSE;
++    biped_get_physics_pill(unit_index, &origin, &height, &radius);
++    if (!finite_point(&origin) || height != 0.0f)
++        return FALSE;
++    target = prop_try_and_get(actor->target.target_prop_index);
++    target_unit = target ? unit_try_and_get(target->unit_index) : NULL;
++    if (!target || target->owner_actor_index != actor_index || target->dead_ticks || !target_unit ||
++        TEST_FLAG(target_unit->object.damage_flags, _object_dead_bit) || !finite_point(&target->body_position))
++        target = NULL;
++    if (pending_form == PF_RANGED && !target)
++        return FALSE;
++    memset(path, 0, sizeof(*path));
++    path->uncovering = TRUE;
++    control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++    nodes[0].parent = -1;
++    nodes[0].cost = 0.0f;
++    nodes[0].center = origin;
++    goal = -1;
++    count = 1;
++    for (j = 0; j < FLOOD_SURFACE_SEARCH_LIMIT; ++j)
++    {
++        current = -1;
++        best_cost = REAL_MAX;
++        for (i = 0; i < count; ++i)
++            if (!nodes[i].closed && nodes[i].cost < best_cost)
++            {
++                current = i; best_cost = nodes[i].cost;
++            }
++        if (current < 0)
++            break;
++        nodes[current].closed = TRUE;
++        if (!surface_read(bsp, nodes[current].surface, &candidate, ring, &ring_count))
++            continue;
++        if (current == 0)
++            to = origin;
++        else
++            offset_point(&candidate.center, &candidate.plane.n, offset, &to);
++        destination_center = to;
++        destination_center.z += destination_center_shift;
++        if (surface_supported(unit_index, &to, &candidate, offset + settings->clearance_margin) &&
++            (destination_climbs || candidate.plane.n.k > 0.71f) &&
++            (pending_form == PF_TANK ? candidate.plane.n.k > 0.71f :
++            firing_position(unit_index, &to, target, settings)) &&
++            segment_clear(unit_index, &destination_center, &destination_center, destination_radius))
++        {
++            goal = current; goal_point = to; break;
++        }
++        for (i = 0; i < ring_count; ++i)
++        {
++            edge = TAG_BLOCK_GET_ELEMENT(&bsp->edges, ring[i], struct collision_edge);
++            side = edge->surface_indices[0] == nodes[current].surface ? 0 : 1;
++            adjacent = edge->surface_indices[1 - side];
++            memset(&candidate, 0, sizeof(candidate));
++            if (!surface_read(bsp, adjacent, &candidate, candidate_ring, &candidate_count))
++                continue;
++            for (known = 0; known < candidate_count && candidate_ring[known] != ring[i]; ++known)
++                ;
++            if (known == candidate_count)
++                continue;
++            /* Opposed faces do not define a traversable fold. */
++            if (dot_product3d(&nodes[current].plane.n, &candidate.plane.n) < -0.01f)
++                continue;
++            v0 = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, edge->vertex_indices[0], struct collision_vertex);
++            v1 = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, edge->vertex_indices[1], struct collision_vertex);
++            if (!finite_point(&v0->point) || !finite_point(&v1->point))
++                continue;
++            edge_length = distance3d(&v0->point, &v1->point);
++            if (!(edge_length > 2.0f * offset))
++                continue;
++            portal.x = (v0->point.x + v1->point.x) * 0.5f;
++            portal.y = (v0->point.y + v1->point.y) * 0.5f;
++            portal.z = (v0->point.z + v1->point.z) * 0.5f;
++            bisector.i = nodes[current].plane.n.i + candidate.plane.n.i;
++            bisector.j = nodes[current].plane.n.j + candidate.plane.n.j;
++            bisector.k = nodes[current].plane.n.k + candidate.plane.n.k;
++            /* For a 90 degree inner corner the radius offset must clear both planes. */
++            edge_length = 1.0f + dot_product3d(&nodes[current].plane.n, &candidate.plane.n);
++            offset_point(&portal, &bisector, offset / edge_length, &portal);
++            if (current == 0)
++                from = origin;
++            else
++                offset_point(&nodes[current].center, &nodes[current].plane.n, offset, &from);
++            offset_point(&candidate.center, &candidate.plane.n, offset, &to);
++            candidate_cost = nodes[current].cost + distance3d(&from, &portal) + distance3d(&portal, &to);
++            if (!(candidate_cost <= settings->maximum_distance) ||
++                !surface_supported(unit_index, &to, &candidate, offset + settings->clearance_margin) ||
++                !segment_clear(unit_index, &from, &portal, radius) ||
++                !segment_clear(unit_index, &portal, &to, radius))
++                continue;
++            known = -1;
++            for (next = 0; next < count; ++next)
++                if (nodes[next].surface == adjacent)
++                {
++                    known = next; break;
++                }
++            if (known >= 0 && nodes[known].cost <= candidate_cost)
++                continue;
++            if (known < 0)
++            {
++                if (count == FLOOD_SURFACE_SEARCH_LIMIT)
++                    continue;
++                known = count++;
++            }
++            candidate.parent = current; candidate.cost = candidate_cost; candidate.portal = portal;
++            nodes[known] = candidate;
++        }
++    }
++    path->query_succeeded = TRUE;
++    if (goal < 0)
++    {
++        path->failed = TRUE;
++        return TRUE;
++    }
++    path->distance = nodes[goal].cost;
++    if (goal == 0 && distance3d(&origin, &goal_point) <= settings->arrival_distance)
++    {
++        path->reached = TRUE;
++        path->tank_path_ready = pending_form == PF_TANK && body->biped.ground_plane.n.k > 0.71f;
++        return TRUE;
++    }
++    next = goal;
++    while (nodes[next].parent > 0)
++        next = nodes[next].parent;
++    waypoint = nodes[next].portal;
++    safe_waypoint = waypoint;
++    /* Probe a clear center path, but steer into contact at the seam. Stopping at
++       radius+margin above the next face would never change physical support. */
++    if (distance3d(&origin, &waypoint) <= settings->arrival_distance)
++    {
++        offset_point(&nodes[next].center, &nodes[next].plane.n, offset, &safe_waypoint);
++        waypoint = nodes[next].center;
++    }
++    if (!segment_clear(unit_index, &origin, &safe_waypoint, radius) ||
++        !steer(body, &origin, &waypoint, settings->throttle, control))
++        path->failed = TRUE;
++    return TRUE;
++}
+diff --git a/port/linux/game/flood_surface_navigation.h b/port/linux/game/flood_surface_navigation.h
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_surface_navigation.h
+@@ -0,0 +1,24 @@
++#ifndef FLOOD_SURFACE_NAVIGATION_H
++#define FLOOD_SURFACE_NAVIGATION_H
++
++#include "pureform.h"
++
++struct unit_control_data;
++
++struct flood_surface_settings {
++    int enabled;
++    float maximum_distance;
++    float arrival_distance;
++    float clearance_margin;
++    float ranged_min_distance;
++    float ranged_max_distance;
++    float throttle;
++};
++
++/* A bounded search of the live collision BSP. No cached map pointers survive a query. */
++int flood_surface_settings_valid(const struct flood_surface_settings *settings);
++int flood_surface_navigate(long actor_index, long unit_index, int pending_form,
++    long destination_variant, const struct flood_surface_settings *settings,
++    struct pf_path *path, struct unit_control_data *control);
++
++#endif
+diff --git a/port/linux/game/flood_test_profile.c b/port/linux/game/flood_test_profile.c
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_test_profile.c
+@@ -0,0 +1,145 @@
++/* Explicit test opt-in, read from the game's working data directory.
++   Palette slots and skeleton identities are authored offline; no tag-name matching. */
++#include "cseries/cseries.h"
++#include "ai/actors.h"
++#include "ai/actor_definitions.h"
++#include "cache/cache_files.h"
++#include "models/model_definitions.h"
++#include "models/model_animation_definitions.h"
++#include "scenario/scenario.h"
++#include "scenario/scenario_definitions.h"
++#include "units/biped_definitions.h"
++#include "flood_pureform.h"
++#include "flood_test_profile.h"
++#include <stdio.h>
++
++static int profile_state;
++static struct flood_pureform_config profile;
++
++static unsigned long word_get(const unsigned char *data)
++{
++    return (unsigned long)data[0] | ((unsigned long)data[1] << 8) |
++        ((unsigned long)data[2] << 16) | ((unsigned long)data[3] << 24);
++}
++
++static void clip_name(char *out, const char *prefix, const char *form)
++{
++    while (*prefix) *out++ = *prefix++;
++    while (*form) *out++ = *form++;
++    *out = 0;
++}
++
++static void profile_load(void)
++{
++    static const char *names[3] = {"ranged", "tank", "stalker"};
++    unsigned char data[49];
++    unsigned long indices[3];
++    struct scenario *scenario;
++    struct tag_reference *reference;
++    struct actor_variant_definition *variant;
++    struct biped_definition *body;
++    struct model *model;
++    FILE *file;
++    size_t size;
++    unsigned long count;
++    int i;
++    int j;
++    profile_state = -1;
++    file = fopen("flood_pureforms_test.bin", "rb");
++    if (!file)
++        return;
++    size = fread(data, 1, sizeof(data), file);
++    fclose(file);
++    profile_state = -2;
++    if (size != 48 || memcmp(data, "PFTEST1\0", 8))
++        return;
++    count = word_get(data + 8);
++    if (count < 3 || count > 256)
++        return;
++    for (i = 0; i < 3; ++i)
++    {
++        indices[i] = word_get(data + 12 + 4*i);
++        if (indices[i] >= count || word_get(data + 36 + 4*i) == 0 || word_get(data + 36 + 4*i) > 64)
++            return;
++        for (j = 0; j < i; ++j)
++            if (indices[i] == indices[j])
++                return;
++    }
++    profile_state = -3;
++    scenario = global_scenario_get();
++    if (!scenario || scenario->ai_actor_palette.count != (long)count || !scenario->ai_actor_palette.address)
++        return;
++    memset(&profile, 0, sizeof(profile));
++    for (i = 0; i < 3; ++i)
++    {
++        reference = TAG_BLOCK_GET_ELEMENT(&scenario->ai_actor_palette, indices[i], struct tag_reference);
++        if (reference->index == NONE || tag_get_group_tag(reference->index) != ACTOR_VARIANT_DEFINITION_TAG)
++            return;
++        variant = actor_variant_definition_get(reference->index);
++        if (variant->unit_reference.index == NONE ||
++            tag_get_group_tag(variant->unit_reference.index) != BIPED_DEFINITION_TAG)
++            return;
++        body = biped_definition_get(variant->unit_reference.index);
++        if (body->object.model.index == NONE || tag_get_group_tag(body->object.model.index) != MODELS_GROUP_TAG ||
++            body->object.animation_graph.index == NONE ||
++            tag_get_group_tag(body->object.animation_graph.index) != ANIMATION_GRAPH_TAG)
++            return;
++        model = model_definition_get(body->object.model.index);
++        if (model->node_list_checksum != word_get(data + 24 + 4*i) ||
++            model->nodes.count != (long)word_get(data + 36 + 4*i))
++            return;
++        profile.variants[i] = reference->index;
++        profile.animation_graphs[i] = body->object.animation_graph.index;
++        profile.morph_delay_ticks[i] = 15;
++        for (j = 0; j < 3; ++j)
++        {
++            clip_name(profile.exit_clips[i][j], "pf exit ", names[j]);
++            clip_name(profile.arrival_clips[i][j], "pf arrive ", names[i]);
++        }
++    }
++    /* Explicit test tuning; these are not recovered retail Halo 3 tag values. */
++    profile.automatic_distance_damage = TRUE;
++    profile.damage_target_policy = FLOOD_DAMAGE_TARGET_PLAYER;
++    profile.distance_damage.distance_threshold = 8.0f;
++    profile.distance_damage.sustain_threshold = 6.0f;
++    profile.distance_damage.morph_seconds = 0.35f;
++    profile.distance_damage.reset_seconds = 0.2f;
++    profile.automatic_ranged_proximity = TRUE;
++    profile.proximity_threshold = 2.0f;
++    profile.automatic_stalker_damage = TRUE;
++    profile.stalker_damage_threshold = 0.2f;
++    profile.stalker_morph_distance = 5.0f;
++    profile.surface_navigation.enabled = TRUE;
++    profile.surface_navigation.maximum_distance = 30.0f;
++    profile.surface_navigation.arrival_distance = 0.2f;
++    profile.surface_navigation.clearance_margin = 0.03f;
++    profile.surface_navigation.ranged_min_distance = 4.0f;
++    profile.surface_navigation.ranged_max_distance = 15.0f;
++    profile.surface_navigation.throttle = 0.7f;
++    profile_state = 1;
++}
++
++int flood_test_profile_try_bind(long actor_index)
++{
++    struct actor_datum *actor;
++    int i;
++    if (!profile_state)
++        profile_load();
++    if (profile_state != 1)
++        return FALSE;
++    actor = actor_try_and_get(actor_index);
++    if (!actor)
++        return FALSE;
++    for (i = 0; i < 3; ++i)
++        if (actor->meta.variant_definition_index == profile.variants[i])
++            return flood_pureform_bind(actor_index, &profile);
++    return FALSE;
++}
++
++int flood_test_profile_status(void) { return profile_state; }
++
++void flood_test_profile_reset(void)
++{
++    profile_state = 0;
++    memset(&profile, 0, sizeof(profile));
++}
+diff --git a/port/linux/game/flood_test_profile.h b/port/linux/game/flood_test_profile.h
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_test_profile.h
+@@ -0,0 +1,8 @@
++#ifndef FLOOD_TEST_PROFILE_H
++#define FLOOD_TEST_PROFILE_H
++
++int flood_test_profile_try_bind(long actor_index);
++int flood_test_profile_status(void);
++void flood_test_profile_reset(void);
++
++#endif
+diff --git a/port/linux/game/flood_pureform_core.c b/port/linux/game/flood_pureform_core.c
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/flood_pureform_core.c
+@@ -0,0 +1,294 @@
++/*
++PUREFORM.C
++
++Native pureform rules reconstructed from the pinned Halo 3 reference.
++See docs/flood_pureforms/README.md and its THIRD_PARTY_NOTICES.txt for provenance.
++*/
++#include "pureform.h"
++
++static int valid_form(int form)
++{
++    return form >= PF_RANGED && form <= PF_STALKER;
++}
++
++int pf_allowed_to_morph(const struct pf_gate *gate, int force, int form)
++{
++    (void)force; /* (the reference does not use force to bypass this gate) */
++    if (!gate || !valid_form(form))
++        return 0;
++    if (gate->globally_disallowed || gate->delay_ticks > 0 || !gate->unit_present ||
++        gate->action_morph_executing || gate->pending_form != PF_NONE ||
++        (gate->inhibited_forms & (1u << form)))
++        return 0;
++    if (gate->motor_program == PF_CLIMB)
++        return (gate->current_form == PF_STALKER && form == PF_RANGED) ||
++            (gate->current_form == PF_RANGED && form == PF_STALKER);
++    return gate->motor_program == PF_GROUND;
++}
++
++int pf_set_pending_form(struct pf_morph_state *state, int form, int force, int priority, int immediate)
++{
++    if (!state || !valid_form(form) || priority < 0 || state->pending_priority > priority)
++        return 0;
++    state->pending_form = form;
++    state->pending_priority = priority;
++    state->force = force != 0;
++    state->immediate = immediate != 0;
++    if (immediate)
++        state->desired_form = form;
++    return 1;
++}
++
++void pf_clear_pending_form(struct pf_morph_state *state)
++{
++    state->pending_form = PF_NONE;
++    state->pending_priority = -1;
++    state->force = 0;
++    state->immediate = 0;
++}
++
++int pf_morph_perform(int current_form, const struct pf_morph_state *state,
++    const struct pf_path *path, struct pf_morph_request *request)
++{
++    int reached;
++    int intermediate;
++    int target;
++    if (!state || !path || !request)
++        return 0;
++    request->form = PF_NONE;
++    request->force = 0;
++    request->immediate = 0;
++    target = state->pending_form;
++    if (!valid_form(current_form) || !valid_form(target))
++        return 0;
++    reached = 0;
++    intermediate = PF_NONE;
++    if (current_form == PF_STALKER)
++    {
++        if (target != PF_RANGED && state->pending_priority < 1)
++            reached = target == PF_TANK ? path->tank_path_ready && path->motor_program != PF_CLIMB : 1;
++        else if (path->uncovering)
++            reached = path->reached;
++    }
++    else if (target == PF_STALKER)
++        reached = 1;
++    else if (path->uncovering)
++    {
++        reached = path->reached;
++        if (current_form == PF_TANK)
++        {
++            if (path->query_succeeded && (path->failed || path->distance > 5.0f))
++                intermediate = PF_STALKER;
++        }
++        else if (path->query_succeeded && !reached)
++        {
++            if (target == PF_TANK)
++            {
++                if (path->failed || path->distance > 7.0f)
++                    intermediate = PF_STALKER;
++                else
++                    reached = 1;
++            }
++            else if (target == PF_RANGED)
++            {
++                if (path->distance > 1.5f)
++                    intermediate = PF_STALKER;
++                else
++                    reached = 1;
++            }
++        }
++    }
++    if (intermediate != PF_NONE)
++        request->form = intermediate;
++    else if (reached)
++    {
++        request->form = target;
++        request->force = state->force;
++        request->immediate = 1;
++    }
++    return request->form != PF_NONE;
++}
++
++int pf_ranged_turtle_desire(int properties_present, float damage_threshold,
++    float ranged_radius, int turtle_timer, int turtle_stimulus, float body_damage,
++    int target_present, float target_distance)
++{
++    float threshold;
++    float radius;
++    int desire;
++    threshold = properties_present && damage_threshold > 0.0f ? damage_threshold : 0.2f;
++    radius = properties_present && ranged_radius > 0.0f ? ranged_radius : 1.0f;
++    desire = 0;
++    if (turtle_timer <= 0 && (turtle_stimulus || body_damage > threshold))
++        desire = 3;
++    if (desire > 0 && target_present && target_distance < radius + 0.5f)
++        desire = 0;
++    return desire;
++}
++
++static int seconds_to_ticks(float seconds, int ticks_per_second)
++{
++    return (int)((float)ticks_per_second * seconds + 0.5f);
++}
++
++void pf_tank_distance_damage_update(const struct pf_damage_properties *properties,
++    struct pf_damage_state *state, const struct pf_damage_input *input,
++    pf_submit_morph submit, void *world)
++{
++    float threshold;
++    if (!properties || !state || !input || !input->properties_present ||
++        !input->target_present || !input->target_flag)
++        return;
++    threshold = state->damage_ticks > 0 ? properties->sustain_threshold : properties->distance_threshold;
++    if (input->melee_layer_executing)
++        threshold *= 2.0f;
++    if (!(input->target_distance >= threshold))
++    {
++        state->damage_ticks = 0;
++        state->reset_ticks = 0;
++        return;
++    }
++    if (input->target_stimulus == 3)
++    {
++        state->damage_ticks = (short)(state->damage_ticks + 1);
++        state->reset_ticks = 0;
++    }
++    else if (state->damage_ticks > 0)
++    {
++        state->damage_ticks = (short)(state->damage_ticks + 1);
++        state->reset_ticks = (short)(state->reset_ticks + 1);
++        if (state->reset_ticks > seconds_to_ticks(properties->reset_seconds, input->ticks_per_second))
++        {
++            state->damage_ticks = 0;
++            state->reset_ticks = 0;
++        }
++    }
++    if (state->damage_ticks > seconds_to_ticks(properties->morph_seconds, input->ticks_per_second) &&
++        input->current_form != PF_RANGED && input->ranged_morph_allowed && !input->animation_busy && submit &&
++        submit(world, PF_RANGED, 1, 0))
++    {
++        state->damage_ticks = 0;
++        state->reset_ticks = 0;
++    }
++}
++
++int pf_stalker_damage_form(float damage, float threshold, int player_damage_present,
++    float player_distance, float morph_distance)
++{
++    if (!(damage > threshold) || !player_damage_present)
++        return PF_NONE;
++    return player_distance > morph_distance ? PF_RANGED : PF_TANK;
++}
++
++int pf_ranged_proximity_form(int properties_present, float threshold, int target_present,
++    float target_distance, int animation_busy, int tank_allowed, int stalker_allowed)
++{
++    if (!properties_present || !target_present || animation_busy)
++        return PF_NONE;
++    if (!(threshold > 0.0f))
++        threshold = 2.0f;
++    if (!(target_distance < threshold))
++        return PF_NONE;
++    if (tank_allowed)
++        return PF_TANK;
++    return stalker_allowed ? PF_STALKER : PF_NONE;
++}
++
++int pf_climb_next_motor(int physics_mode, float ground_normal_z, int climb_ticks, int ticks_per_second)
++{
++    if (physics_mode != 1)
++        return PF_MOTOR_NONE;
++    if (ground_normal_z > 0.71f)
++        return PF_GROUND;
++    if (climb_ticks > seconds_to_ticks(0.25f, ticks_per_second))
++        return PF_AIRBORNE;
++    return PF_MOTOR_NONE;
++}
++
++static void cross3d(const struct pf_vec3 *a, const struct pf_vec3 *b, struct pf_vec3 *result)
++{
++    float x;
++    float y;
++    x = a->y * b->z - a->z * b->y;
++    y = a->z * b->x - a->x * b->z;
++    result->z = a->x * b->y - a->y * b->x;
++    result->x = x;
++    result->y = y;
++}
++
++int pf_climb_direction(const struct pf_vec3 *normal, const struct pf_vec3 *aiming,
++    const struct pf_vec3 *movement, pf_normalize3d normalize, struct pf_vec3 *direction)
++{
++    struct pf_vec3 forward;
++    struct pf_vec3 left;
++    struct pf_vec3 fallback;
++    float length_squared;
++    if (!normal || !aiming || !movement || !normalize || !direction)
++        return 0;
++    length_squared = normal->x * normal->x + normal->y * normal->y + normal->z * normal->z;
++    if (!(length_squared > 0.999f && length_squared < 1.001f))
++        return 0;
++    forward = *aiming;
++    cross3d(normal, &forward, &left);
++    if (normalize(&left) == 0.0f)
++    {
++        fallback.x = 0.0f;
++        fallback.y = 0.0f;
++        fallback.z = 1.0f;
++        cross3d(normal, &fallback, &left);
++        if (normalize(&left) == 0.0f)
++        {
++            fallback.x = 1.0f;
++            fallback.z = 0.0f;
++            cross3d(normal, &fallback, &left);
++            normalize(&left);
++        }
++    }
++    cross3d(&left, normal, &forward);
++    normalize(&forward);
++    direction->x = forward.x * movement->x + left.x * movement->y;
++    direction->y = forward.y * movement->x + left.y * movement->y;
++    direction->z = forward.z * movement->x + left.z * movement->y + movement->z;
++    normalize(direction);
++    return 1;
++}
++
++int pf_replace_body(int actor, int target_form, int target_definition,
++    const struct pf_body_ops *ops, void *world)
++{
++    struct pf_body before;
++    struct pf_body after;
++    int new_unit;
++    if (!ops || !ops->read || !ops->spawn || !ops->prepare || !ops->attach || !ops->discard ||
++        !valid_form(target_form) || target_definition == -1 || actor == -1 ||
++        !ops->read(world, actor, &before) || !before.alive || before.actor != actor || before.unit == -1 ||
++        !valid_form(before.form) || before.form == target_form)
++        return PF_HANDOVER_INVALID;
++    new_unit = -1;
++    if (!ops->spawn(world, target_definition, &before, &new_unit))
++    {
++        if (new_unit != -1 && new_unit != before.unit)
++            ops->discard(world, new_unit);
++        return PF_HANDOVER_SPAWN_FAILED;
++    }
++    if (new_unit == -1 || new_unit == before.unit)
++        return PF_HANDOVER_SPAWN_FAILED;
++    if (!ops->prepare(world, new_unit, &before))
++    {
++        ops->discard(world, new_unit);
++        return PF_HANDOVER_PREPARE_FAILED;
++    }
++    if (!ops->read(world, actor, &after) || after.actor != actor || after.unit != before.unit ||
++        after.form != before.form || !after.alive)
++    {
++        ops->discard(world, new_unit);
++        return PF_HANDOVER_SOURCE_CHANGED;
++    }
++    if (!ops->attach(world, actor, before.unit, new_unit))
++    {
++        ops->discard(world, new_unit);
++        return PF_HANDOVER_ATTACH_FAILED;
++    }
++    ops->discard(world, before.unit);
++    return PF_HANDOVER_OK;
++}
+diff --git a/port/linux/game/pureform.h b/port/linux/game/pureform.h
+new file mode 100644
+--- /dev/null
++++ b/port/linux/game/pureform.h
+@@ -0,0 +1,137 @@
++#ifndef FLOOD_PUREFORM_H
++#define FLOOD_PUREFORM_H
++
++typedef char pf_requires_32_bit_int[(sizeof(int) == 4) ? 1 : -1];
++typedef char pf_requires_16_bit_short[(sizeof(short) == 2) ? 1 : -1];
++
++#if defined(_WIN32) && defined(PUREFORM_TEST_DLL)
++#define PF_API __declspec(dllexport)
++#else
++#define PF_API
++#endif
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum pf_form { PF_NONE = -1, PF_RANGED = 0, PF_TANK = 1, PF_STALKER = 2 };
++enum pf_motor { PF_MOTOR_NONE = -1, PF_GROUND = 0, PF_AIRBORNE = 1, PF_CLIMB = 7 };
++
++struct pf_morph_state {
++    int pending_form;
++    int pending_priority;
++    int desired_form;
++    int force;
++    int immediate;
++};
++
++struct pf_gate {
++    int globally_disallowed;
++    int delay_ticks;
++    int unit_present;
++    int action_morph_executing;
++    int pending_form;
++    unsigned int inhibited_forms;
++    int motor_program;
++    int current_form;
++};
++
++struct pf_path {
++    int uncovering;
++    int query_succeeded;
++    int reached;
++    int failed;
++    float distance;
++    int tank_path_ready;
++    int motor_program;
++};
++
++struct pf_morph_request {
++    int form;
++    int force;
++    int immediate;
++};
++
++struct pf_damage_properties {
++    float distance_threshold;
++    float sustain_threshold;
++    float morph_seconds;
++    float reset_seconds;
++};
++
++struct pf_damage_state { int damage_ticks; int reset_ticks; };
++struct pf_damage_input {
++    int properties_present;
++    int target_present;
++    int target_flag;
++    int melee_layer_executing;
++    float target_distance;
++    int target_stimulus;
++    int current_form;
++    int ranged_morph_allowed;
++    int animation_busy;
++    int ticks_per_second;
++};
++
++struct pf_vec3 { float x; float y; float z; };
++
++/* (the adapter must keep the engine's generation-bearing actor and unit handles) */
++struct pf_body {
++    int actor;
++    int unit;
++    int form;
++    int alive;
++    int motor_program;
++    struct pf_vec3 position;
++    struct pf_vec3 forward;
++    struct pf_vec3 up;
++    struct pf_vec3 support_normal;
++};
++
++struct pf_body_ops {
++    int (*read)(void *world, int actor, struct pf_body *body);
++    int (*spawn)(void *world, int definition, const struct pf_body *old_body, int *new_unit);
++    int (*prepare)(void *world, int new_unit, const struct pf_body *old_body);
++    /* (failure must leave the actor attached to its original unit) */
++    int (*attach)(void *world, int actor, int expected_unit, int new_unit);
++    void (*discard)(void *world, int unit);
++};
++
++enum pf_handover_result {
++    PF_HANDOVER_INVALID = -1,
++    PF_HANDOVER_SOURCE_CHANGED = -2,
++    PF_HANDOVER_SPAWN_FAILED = -3,
++    PF_HANDOVER_PREPARE_FAILED = -4,
++    PF_HANDOVER_ATTACH_FAILED = -5,
++    PF_HANDOVER_OK = 1
++};
++
++typedef int (*pf_submit_morph)(void *world, int form, int force, int immediate);
++typedef float (*pf_normalize3d)(struct pf_vec3 *vector);
++
++PF_API int pf_allowed_to_morph(const struct pf_gate *gate, int force, int form);
++PF_API int pf_set_pending_form(struct pf_morph_state *state, int form, int force, int priority, int immediate);
++PF_API void pf_clear_pending_form(struct pf_morph_state *state);
++PF_API int pf_morph_perform(int current_form, const struct pf_morph_state *state,
++    const struct pf_path *path, struct pf_morph_request *request);
++PF_API int pf_ranged_turtle_desire(int properties_present, float damage_threshold,
++    float ranged_radius, int turtle_timer, int turtle_stimulus, float body_damage,
++    int target_present, float target_distance);
++PF_API void pf_tank_distance_damage_update(const struct pf_damage_properties *properties,
++    struct pf_damage_state *state, const struct pf_damage_input *input,
++    pf_submit_morph submit, void *world);
++PF_API int pf_stalker_damage_form(float damage, float threshold, int player_damage_present,
++    float player_distance, float morph_distance);
++PF_API int pf_ranged_proximity_form(int properties_present, float threshold, int target_present,
++    float target_distance, int animation_busy, int tank_allowed, int stalker_allowed);
++PF_API int pf_climb_next_motor(int physics_mode, float ground_normal_z, int climb_ticks,
++    int ticks_per_second);
++/* (normalization is supplied by the engine so the port uses its deterministic maths) */
++PF_API int pf_climb_direction(const struct pf_vec3 *normal, const struct pf_vec3 *aiming,
++    const struct pf_vec3 *movement, pf_normalize3d normalize, struct pf_vec3 *direction);
++PF_API int pf_replace_body(int actor, int target_form, int target_definition,
++    const struct pf_body_ops *ops, void *world);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/docs/flood_pureforms/README.md b/docs/flood_pureforms/README.md
+new file mode 100644
+--- /dev/null
++++ b/docs/flood_pureforms/README.md
+@@ -0,0 +1,9 @@
++# Experimental pureform adapter
++
++The module is inactive until an actor is explicitly registered with loaded variants and compatible clips. It does not replace the game AI automatically. Registration is local-game only. An optional tank distance-damage rule requires explicit profile parameters and a player/enemy target policy; the reference field and perception mapping have not been independently verified against retail Halo 3. Optional ranged proximity and stalker damage rules use explicit thresholds. Stalker damage uses CE recent_body_damage, whose units are not verified against H3. Pending navigation decisions use an explicitly enabled surface-navigation provider or a fresh path_query callback. The callback must not mutate the engine and its motor field is overridden by actual body physics. flood_pureform_pending exposes the current intent. The surface provider searches up to 48 ordinary BSP faces, checks static sphere clearance, and steers through the unit-control hook without changing position or support. It does not replace pursuit tactics, handle jumps or plan around moving obstacles. Bindings are discarded before checkpoint loads and map changes.
++
++An optional flood_pureforms_test.bin file in the working data directory enables an authored test profile. Its 48-byte descriptor contains an exact palette count, three explicit palette slots, model checksums and node counts. Missing or incompatible descriptors leave automatic registration disabled. No tag names are searched. The loader uses explicit test tuning and re-registers matching actors after checkpoint reset. Android file placement and gameplay still require device verification.
++
++This patch has isolated native tests and 32-bit header checks; a complete game build and Android gameplay have not been validated. Actor attachment and animation completion must be checked in real scenarios. Static-BSP clearance does not validate all dynamic-object collisions.
++
++Reference revisions and notices are retained in THIRD_PARTY_NOTICES.txt.
+diff --git a/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt b/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt
+new file mode 100644
+--- /dev/null
++++ b/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt
+@@ -0,0 +1,33 @@
++Halo 3 reference and derived rules: summers-aaron/halo-3, revision fd0106503afb9ebc39af7321254bc7f27a9335b3
++
++MIT License (Amended)
++
++Copyright (c) 2026 Aaron Summers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++No permission is granted to any person who enjoys products made by 343
++Industries or Halo Studios. Examples of enjoyment include, but are not limited
++to: completing the Halo 4 campaign without embarrassment, purchasing the color
++blue as a separate digital item, producing or consuming a forty-minute lore
++breakdown of promotional imagery, or getting visibly excited over a footnote
++in a licensed novel.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++OpenCE climb reference: OpenCommunityEdition/OpenCE, revision a693b2156f1e5f4b3dac15b477570649faf0a69f
++The OpenCE source block in the generated test harness retains its upstream licence; see the OpenCE repository root LICENSE. It is not included in the portable C library.
