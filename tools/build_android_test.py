@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 PIN = 'a693b2156f1e5f4b3dac15b477570649faf0a69f'
 URL = 'https://github.com/OpenCommunityEdition/OpenCE.git'
-APP_ID = 'com.halo.decomp.pureformstest'
+APP_ID = 'com.halo.decomp.pureformscover'
 
 
 def run(command, cwd=None):
@@ -34,7 +34,7 @@ def isolate_app(source):
     specifications = (
         (app / 'src/main/AndroidManifest.xml',
          [('android:authorities="com.halo.decomp.update"', 'android:authorities="' + APP_ID + '.update"'),
-          ('android:label="@string/app_name"', 'android:label="OpenCE Flood Test"')]),
+          ('android:label="@string/app_name"', 'android:label="OpenCE Flood IA"')]),
         (app / 'src/main/res/xml/mcc_shortcuts.xml',
          [('android:targetPackage="com.halo.decomp"', 'android:targetPackage="' + APP_ID + '"')]),
         (app / 'src/main/java/com/halo/decomp/UpdateProvider.java',
