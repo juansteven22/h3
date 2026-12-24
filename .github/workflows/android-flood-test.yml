@@ -14,11 +14,19 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
-      - name: Cache Gradle dependencies
-        uses: gradle/actions/setup-gradle@v6
+      # OpenCE and its Gradle files are fetched by the build step below.
+      # Cache downloads using files already in this source-only checkout.
+      - name: Restore Gradle downloads
+        id: gradle-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
-          cache-provider: basic
-          cache-read-only: false
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ${{ runner.os }}-flood-gradle-v1-${{ hashFiles('tools/build_android_test.py', 'integration/opence_pureforms.patch') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-flood-gradle-v1-${{ hashFiles('tools/build_android_test.py', 'integration/opence_pureforms.patch') }}-
       - name: Build isolated Android test app
         shell: bash
         env:
@@ -27,6 +35,15 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
           export PATH="$JAVA_HOME/bin:$PATH"
           python3 -u tools/build_android_test.py --fetch --setup 2>&1 | tee android-build.log
+      - name: Save Gradle downloads including partial progress
+        if: ${{ always() && !cancelled() && steps.gradle-cache.outputs.cache-primary-key != '' && steps.gradle-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         with:
           name: OpenCE-Flood-Pureforms-APK
