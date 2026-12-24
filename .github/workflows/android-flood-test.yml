@@ -14,8 +14,15 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+          cache-read-only: false
       - name: Build isolated Android test app
         shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.workers.max=1 -Dorg.gradle.parallel=false
         run: |
           export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"
           export PATH="$JAVA_HOME/bin:$PATH"
