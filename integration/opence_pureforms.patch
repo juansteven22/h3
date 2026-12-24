@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,723 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -138,6 +138,7 @@ new file mode 100644
 +#include "tag_files/tag_groups.h"
 +#include "units/bipeds.h"
 +#include "units/biped_definitions.h"
++#include "units/units.h"
 +#include "units/unit_control_data.h"
 +#include "flood_pureform.h"
 +#include "flood_test_profile.h"
@@ -159,6 +160,8 @@ new file mode 100644
 +    int sampled;
 +    long sample_tick;
 +    struct pf_damage_state damage_state;
++    struct pf_ranged_cover_state cover_state;
++    int cover_active;
 +    struct pf_morph_state intent;
 +    struct pf_path navigation_path;
 +    int navigation_ready;
@@ -622,6 +625,24 @@ new file mode 100644
 +    }
 +}
 +
++static void automatic_ranged_cover(struct flood_binding *binding, struct actor_datum *actor)
++{
++    struct prop_datum *prop;
++    int target_present;
++    float target_distance;
++    int busy;
++    if (!binding->config.automatic_ranged_cover)
++        return;
++    prop = prop_try_and_get(actor->target.target_prop_index);
++    target_present = valid_target(binding, prop, FALSE);
++    target_distance = target_present ?
++        distance3d(&actor->input.position.body_position, &prop->body_position) : 0.0f;
++    busy = binding->phase != FLOOD_READY || binding->intent.pending_form != PF_NONE ||
++        unit_is_playing_custom_animation(binding->unit_index);
++    binding->cover_active = pf_ranged_cover_tick(&binding->cover_state, binding->form,
++        actor->input.recent_body_damage, target_present, target_distance, busy, TICKS_PER_SECOND);
++}
++
 +static void pending_form_tick(struct flood_binding *binding)
 +{
 +    struct pf_path path;
@@ -675,7 +696,17 @@ new file mode 100644
 +        return;
 +    }
 +    binding = binding_get(actor_index);
-+    if (!binding || !binding->config.surface_navigation.enabled)
++    if (!binding)
++        return;
++    if (binding->cover_active && binding->form == PF_RANGED && binding->phase == FLOOD_READY &&
++        binding->intent.pending_form == PF_NONE)
++    {
++        control->control_flags |= FLAG(_unit_control_crouch_modifier_bit);
++        control->control_flags &= ~FLAG(_unit_control_weapon_primary_trigger_bit);
++        control->primary_trigger = 0.0f;
++        control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++    }
++    if (!binding->config.surface_navigation.enabled)
 +        return;
 +    binding->navigation_ready = FALSE;
 +    target = binding->intent.pending_form;
@@ -706,6 +737,7 @@ new file mode 100644
 +        --binding->delay_ticks;
 +    automatic_damage_tick(binding, actor);
 +    automatic_form_decision(binding, actor);
++    automatic_ranged_cover(binding, actor);
 +    pending_form_tick(binding);
 +}
 +
@@ -813,7 +845,7 @@ diff --git a/port/linux/game/flood_pureform.h b/port/linux/game/flood_pureform.h
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +#ifndef FLOOD_PUREFORM_OPENCE_H
 +#define FLOOD_PUREFORM_OPENCE_H
 +
@@ -844,6 +876,7 @@ new file mode 100644
 +    struct pf_damage_properties distance_damage;
 +    int automatic_ranged_proximity;
 +    float proximity_threshold;
++    int automatic_ranged_cover;
 +    int automatic_stalker_damage;
 +    float stalker_damage_threshold;
 +    float stalker_morph_distance;
@@ -1342,7 +1375,7 @@ diff --git a/port/linux/game/flood_test_profile.c b/port/linux/game/flood_test_p
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_test_profile.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,146 @@
 +/* Explicit test opt-in, read from the game's working data directory.
 +   Palette slots and skeleton identities are authored offline; no tag-name matching. */
 +#include "cseries/cseries.h"
@@ -1451,6 +1484,7 @@ new file mode 100644
 +    profile.distance_damage.reset_seconds = 0.2f;
 +    profile.automatic_ranged_proximity = TRUE;
 +    profile.proximity_threshold = 2.0f;
++    profile.automatic_ranged_cover = TRUE;
 +    profile.automatic_stalker_damage = TRUE;
 +    profile.stalker_damage_threshold = 0.2f;
 +    profile.stalker_morph_distance = 5.0f;
@@ -1505,7 +1539,7 @@ diff --git a/port/linux/game/flood_pureform_core.c b/port/linux/game/flood_puref
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform_core.c
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,341 @@
 +/*
 +PUREFORM.C
 +
@@ -1632,6 +1666,53 @@ new file mode 100644
 +    if (desire > 0 && target_present && target_distance < radius + 0.5f)
 +        desire = 0;
 +    return desire;
++}
++
++/*
++ * CE-specific adaptation of H3's ranged turtle desire/control. H3 uses a
++ * stimulus system and randomized, tag-defined times; CE does not expose the
++ * same data here. This deterministic five-second hold and two-second cooldown
++ * are test values, not recovered retail parameters or equivalent team logic.
++ */
++int pf_ranged_cover_tick(struct pf_ranged_cover_state *state, int current_form,
++    float body_damage, int target_present, float target_distance, int animation_busy,
++    int ticks_per_second)
++{
++    if (!state)
++        return 0;
++    if (current_form != PF_RANGED || animation_busy || ticks_per_second <= 0 ||
++        ticks_per_second > 1000 || !(body_damage >= 0.0f) ||
++        (target_present && !(target_distance >= 0.0f)))
++    {
++        state->remaining_ticks = 0;
++        state->cooldown_ticks = 0;
++        return 0;
++    }
++    if (state->remaining_ticks > 0)
++    {
++        if (target_present && target_distance < 1.0f)
++        {
++            state->remaining_ticks = 0;
++            state->cooldown_ticks = ticks_per_second * 2;
++            return 0;
++        }
++        --state->remaining_ticks;
++        if (!state->remaining_ticks)
++            state->cooldown_ticks = ticks_per_second * 2;
++        return 1;
++    }
++    if (state->cooldown_ticks > 0)
++    {
++        --state->cooldown_ticks;
++        return 0;
++    }
++    if (pf_ranged_turtle_desire(1, 0.2f, 1.0f, 0, 0, body_damage,
++            target_present, target_distance) > 0)
++    {
++        state->remaining_ticks = ticks_per_second * 5 - 1;
++        return 1;
++    }
++    return 0;
 +}
 +
 +static int seconds_to_ticks(float seconds, int ticks_per_second)
@@ -1804,7 +1885,7 @@ diff --git a/port/linux/game/pureform.h b/port/linux/game/pureform.h
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/pureform.h
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,142 @@
 +#ifndef FLOOD_PUREFORM_H
 +#define FLOOD_PUREFORM_H
 +
@@ -1866,6 +1947,8 @@ new file mode 100644
 +};
 +
 +struct pf_damage_state { int damage_ticks; int reset_ticks; };
++/* CE adaptation: a bounded, per-actor hold and cooldown for ranged cover. */
++struct pf_ranged_cover_state { int remaining_ticks; int cooldown_ticks; };
 +struct pf_damage_input {
 +    int properties_present;
 +    int target_present;
@@ -1923,6 +2006,9 @@ new file mode 100644
 +PF_API int pf_ranged_turtle_desire(int properties_present, float damage_threshold,
 +    float ranged_radius, int turtle_timer, int turtle_stimulus, float body_damage,
 +    int target_present, float target_distance);
++PF_API int pf_ranged_cover_tick(struct pf_ranged_cover_state *state, int current_form,
++    float body_damage, int target_present, float target_distance, int animation_busy,
++    int ticks_per_second);
 +PF_API void pf_tank_distance_damage_update(const struct pf_damage_properties *properties,
 +    struct pf_damage_state *state, const struct pf_damage_input *input,
 +    pf_submit_morph submit, void *world);
