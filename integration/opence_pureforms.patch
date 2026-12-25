@@ -2087,8 +2087,8 @@ diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
  	{
  		real magnitude_squared = magnitude_squared3d(direction);
  
-+		/* A coincident target has no usable look direction this tick. */
-+		if (specification->type == _direction_specification_target && !(magnitude_squared > 1.0e-12f))
++		/* Reject unusable target and prop look vectors before the debug assertion. */
++		if ((specification->type == _direction_specification_target || specification->type == _direction_specification_prop) && !valid_realcmp(magnitude_squared, 1.0f))
 +			return FALSE;
 +
  		if (!valid_realcmp(magnitude_squared, 1.0f))
