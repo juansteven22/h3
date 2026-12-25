@@ -2080,3 +2080,17 @@ new file mode 100644
 +
 +OpenCE climb reference: OpenCommunityEdition/OpenCE, revision a693b2156f1e5f4b3dac15b477570649faf0a69f
 +The OpenCE source block in the generated test harness retains its upstream licence; see the OpenCE repository root LICENSE. It is not included in the portable C library.
+diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
+--- a/source/ai/actor_looking.c
++++ b/source/ai/actor_looking.c
+@@ -1105,6 +1105,10 @@
+ 	{
+ 		real magnitude_squared = magnitude_squared3d(direction);
+ 
++		/* A coincident target has no usable look direction this tick. */
++		if (specification->type == _direction_specification_target && !(magnitude_squared > 1.0e-12f))
++			return FALSE;
++
+ 		if (!valid_realcmp(magnitude_squared, 1.0f))
+ 		{
+ 			real magnitude = square_root(magnitude_squared);
