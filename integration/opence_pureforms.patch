@@ -143,7 +143,7 @@ new file mode 100644
 +#include "flood_pureform.h"
 +#include "flood_test_profile.h"
 +
-+#ifdef __ANDROID__
++#if defined(HALO_ANDROID) || defined(__ANDROID__)
 +#include <stdio.h>
 +/* A bounded, map-local trace for checking actual support and handovers.
 +   The test profile explicitly opts into this module. No saved game data. */
@@ -1009,7 +1009,7 @@ new file mode 100644
 +
 +void flood_pureform_reset(void)
 +{
-+#ifdef __ANDROID__
++#if defined(HALO_ANDROID) || defined(__ANDROID__)
 +    surface_records = 0;
 +#endif
 +    memset(bindings, 0, sizeof(bindings));
@@ -1091,7 +1091,7 @@ diff --git a/port/linux/game/flood_surface_navigation.c b/port/linux/game/flood_
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_surface_navigation.c
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,775 @@
 +/* Surface navigation authored for the OpenCE adapter. The edge-ring convention,
 +   signed plane designators and steering basis follow the pinned OpenCE sources.
 +   This is a new bounded planner, not a reconstruction of Halo 3's pathfinder. */
@@ -1110,12 +1110,15 @@ new file mode 100644
 +
 +#define FLOOD_SURFACE_SEARCH_LIMIT 48
 +#define FLOOD_SURFACE_EDGE_LIMIT 8
++#define FLOOD_PANEL_PROBES 8
++#define FLOOD_PANEL_RADIUS 2.5f
 +#define FLOOD_PERCH_HISTORY 32
 +
 +struct surface_node {
 +    long surface;
 +    int parent;
 +    int closed;
++    int free_panel;
 +    real cost;
 +    real_plane3d plane;
 +    real_point3d center;
@@ -1375,6 +1378,109 @@ new file mode 100644
 +        hit.surface_index == node->surface;
 +}
 +
++/* An expanded floor can consist of multiple convex polygons. Accept
++   a different support at the seam only when the straight approach actually
++   crosses a common edge between two coplanar, unbroken floor faces. */
++static int contact_floor(long unit, const struct collision_bsp *bsp,
++    const struct surface_node *floor, const real_point3d *origin,
++    const real_point3d *portal, real depth)
++{
++    struct collision_result hit;
++    real_vector3d down;
++    struct surface_node other;
++    long ring[FLOOD_SURFACE_EDGE_LIMIT];
++    int i, count;
++    down.i = down.j = 0.f;
++    down.k = -depth;
++    if (!collision_test_vector(FLAG(_collision_test_structure_bit), portal, &down, unit, &hit) ||
++        hit.type != _collision_result_structure)
++        return FALSE;
++    if (hit.surface_index == floor->surface)
++        return TRUE;
++    if (!surface_read(bsp, hit.surface_index, &other, ring, &count) ||
++        dot_product3d(&other.plane.n, &floor->plane.n) < 0.99999f ||
++        other.plane.d < floor->plane.d - 0.0001f || other.plane.d > floor->plane.d + 0.0001f)
++        return FALSE;
++    for (i = 0; i < count; ++i)
++    {
++        struct collision_edge *e = TAG_BLOCK_GET_ELEMENT(&bsp->edges, ring[i], struct collision_edge);
++        struct collision_vertex *a, *b;
++        real x, y, side_a, side_b;
++        if (e->surface_indices[0] != floor->surface && e->surface_indices[1] != floor->surface)
++            continue;
++        a = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, e->vertex_indices[0], struct collision_vertex);
++        b = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, e->vertex_indices[1], struct collision_vertex);
++        x = portal->x - origin->x;
++        y = portal->y - origin->y;
++        side_a = x * (a->point.y - origin->y) - y * (a->point.x - origin->x);
++        side_b = x * (b->point.y - origin->y) - y * (b->point.x - origin->x);
++        if (side_a * side_b <= 0.f)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++/* Only the current floor gets proximity probes. Adjacent walls already
++   have portals, so check eight short rays and deduplicate hits before
++   validating any extra sphere sweeps. */
++static long panel_probe(long unit, const real_point3d *origin, int sample)
++{
++    static const real direction[FLOOD_PANEL_PROBES][2] = {
++        {1.f,0.f},{-1.f,0.f},{0.f,1.f},{0.f,-1.f},
++        {.70710678f,.70710678f},{.70710678f,-.70710678f},
++        {-.70710678f,.70710678f},{-.70710678f,-.70710678f}
++    };
++    real_vector3d scan;
++    struct collision_result hit;
++    scan.i = direction[sample][0] * FLOOD_PANEL_RADIUS;
++    scan.j = direction[sample][1] * FLOOD_PANEL_RADIUS;
++    scan.k = 0.f;
++    if (collision_test_vector(FLAG(_collision_test_structure_bit), origin, &scan, unit, &hit) &&
++        hit.type == _collision_result_structure)
++        return hit.surface_index;
++    return NONE;
++}
++
++/* The sphere must touch a freestanding panel while still supported by
++   the floor. Confirm a contact band above and below its center, then
++   sweep the approach and the first climb. Only square joins qualify. */
++static int contact_wall(long unit, const struct collision_bsp *bsp,
++    const struct surface_node *floor, const real_point3d *origin, real radius,
++    real margin, long surface, struct surface_node *wall)
++{
++    real_point3d portal, check, center;
++    long ring[FLOOD_SURFACE_EDGE_LIMIT];
++    int count;
++    real distance;
++    if (!surface_read(bsp, surface, wall, ring, &count) ||
++        wall->plane.n.k < -0.0001f || wall->plane.n.k > 0.0001f)
++        return FALSE;
++    distance = wall->plane.n.i * origin->x + wall->plane.n.j * origin->y +
++        wall->plane.n.k * origin->z - wall->plane.d;
++    if (!(distance >= radius - 0.001f && distance <= FLOOD_PANEL_RADIUS))
++        return FALSE;
++    offset_point(origin, &wall->plane.n, radius - distance, &portal);
++    check = portal;
++    check.z -= margin;
++    if (!contact_floor(unit, bsp, floor, origin, &portal, radius + margin) ||
++        !surface_supported(unit, &portal, wall, radius + margin) ||
++        !surface_supported(unit, &check, wall, radius + margin))
++        return FALSE;
++    check.z += 2.f * margin;
++    if (!surface_supported(unit, &check, wall, radius + margin) ||
++        !segment_clear(unit, origin, &portal, radius))
++        return FALSE;
++    offset_point(&wall->center, &wall->plane.n, radius + margin, &center);
++    if (!surface_supported(unit, &center, wall, radius + margin * 2.f) ||
++        !segment_clear(unit, &portal, &center, radius))
++        return FALSE;
++    wall->portal = portal;
++    wall->parent = 0;
++    wall->free_panel = TRUE;
++    wall->cost = distance3d(origin, &portal) + distance3d(&portal, &center);
++    return TRUE;
++}
++
 +static int steer(const struct biped_datum *body, int simple_creature, const real_point3d *origin,
 +    const real_point3d *waypoint, real throttle, struct unit_control_data *control)
 +{
@@ -1598,7 +1704,7 @@ new file mode 100644
 +                   wall when the ceiling is blocked or would be a long detour. */
 +                score = candidate_cost;
 +                if (seek_perch && candidate.plane.n.k > -0.71f)
-+                    score += 6.0f;
++                    score += nodes[current].free_panel ? 3.0f : 6.0f;
 +                if (score < goal_score)
 +                {
 +                    goal = current;
@@ -1611,6 +1717,35 @@ new file mode 100644
 +        }
 +        if (goal_score <= best_cost)
 +            break;
++        if (current == 0 && seek_perch && nodes[0].plane.n.k > 0.99999f)
++        {
++            long seen[FLOOD_PANEL_PROBES];
++            int hits = 0;
++            for (i = 0; i < FLOOD_PANEL_PROBES; ++i)
++            {
++                adjacent = panel_probe(unit_index, &origin, i);
++                if (!VALID_INDEX(adjacent, bsp->surfaces.count) || adjacent == nodes[0].surface)
++                    continue;
++                for (next = 0; next < hits && seen[next] != adjacent; ++next)
++                    ;
++                if (next != hits)
++                    continue;
++                seen[hits++] = adjacent;
++                for (next = 0; next < ring_count; ++next)
++                {
++                    edge = TAG_BLOCK_GET_ELEMENT(&bsp->edges, ring[next], struct collision_edge);
++                    if (edge->surface_indices[0] == adjacent || edge->surface_indices[1] == adjacent)
++                        break;
++                }
++                if (next != ring_count)
++                    continue;
++                memset(&candidate, 0, sizeof(candidate));
++                if (contact_wall(unit_index, bsp, &nodes[0], &origin, radius,
++                    settings->clearance_margin, adjacent, &candidate) &&
++                    candidate.cost <= settings->maximum_distance && count < FLOOD_SURFACE_SEARCH_LIMIT)
++                    nodes[count++] = candidate;
++            }
++        }
 +        for (i = 0; i < ring_count; ++i)
 +        {
 +            edge = TAG_BLOCK_GET_ELEMENT(&bsp->edges, ring[i], struct collision_edge);
