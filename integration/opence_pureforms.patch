@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,898 @@
+@@ -0,0 +1,922 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -676,7 +676,7 @@ new file mode 100644
 +    {
 +        for (step = 0; step < 3; ++step)
 +        {
-+            ticks = normalize3d(&aim) / speed_per_tick;
++            ticks = 0.62f * normalize3d(&aim) / speed_per_tick;
 +            aim.i = direct.i + ticks * velocity.i;
 +            aim.j = direct.j + ticks * velocity.j;
 +            aim.k = direct.k + ticks * velocity.k;
@@ -855,6 +855,30 @@ new file mode 100644
 +        if (!valid_target(binding, prop, FALSE) || !prop->enemy || prop->unit_index == binding->unit_index)
 +            return;
 +        trial = *control;
++        /* Prefer melee up close and a clear ground shot at long range.
++           Keep the original surface search if the body will not fit. */
++        if (binding->config.keep_ranged_on_perch && body_motor(body) == PF_GROUND &&
++            body->biped.support_surface_index != NONE)
++        {
++            real range = distance3d(&body->object.position, &prop->body_position);
++            int choice = range < 2.2f ? PF_TANK : range > 9.f ? PF_RANGED : PF_NONE;
++            if (choice != PF_NONE && morph_allowed(binding, choice, FALSE, FALSE))
++            {
++                struct flood_surface_settings local = binding->config.surface_navigation;
++                struct pf_path here;
++                local.seek_perch = FALSE;
++                if (flood_surface_navigate(actor_index, binding->unit_index, choice,
++                    binding->config.variants[choice], &local, &here, &trial) &&
++                    !here.failed && here.reached && request_morph(binding, choice, FALSE, FALSE))
++                {
++                    surface_trace("ground", actor_index, choice, (int)(range * 100));
++                    control->throttle.i = control->throttle.j = control->throttle.k = 0.f;
++                    control->control_flags &= ~FLAG(_unit_control_jump_bit);
++                    return;
++                }
++                trial = *control;
++            }
++        }
 +        if (!flood_surface_navigate(actor_index, binding->unit_index, PF_RANGED,
 +            binding->config.variants[PF_RANGED], &binding->config.surface_navigation,
 +            &binding->navigation_path, &trial) || binding->navigation_path.failed)
@@ -2662,7 +2686,7 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
 +				forward.i = ray.x;
 +				forward.j = ray.y;
 +				forward.k = ray.z;
-+				error = 0.0f;
++				error = 0.05236f; /* 3 degrees, sampled by CE per spike */
 +				velocity = 0.0f;
 +			}
 +		}
