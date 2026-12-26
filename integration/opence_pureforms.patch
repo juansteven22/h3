@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,779 @@
+@@ -0,0 +1,898 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -142,6 +142,27 @@ new file mode 100644
 +#include "units/unit_control_data.h"
 +#include "flood_pureform.h"
 +#include "flood_test_profile.h"
++
++#ifdef __ANDROID__
++#include <stdio.h>
++/* A bounded, map-local trace for checking actual support and handovers.
++   The test profile explicitly opts into this module. No saved game data. */
++static int surface_records;
++static void surface_trace(const char *event, long actor, int form, int result)
++{
++    FILE *stream;
++    if (surface_records >= 240)
++        return;
++    stream = fopen("flood_surface_test.txt", surface_records ? "a" : "w");
++    if (!stream)
++        return;
++    fprintf(stream, "%ld %ld %s %d %d\n", (long)game_time_get(), actor, event, form, result);
++    ++surface_records;
++    fclose(stream);
++}
++#else
++#define surface_trace(event,actor,form,result) ((void)0)
++#endif
 +
 +#define FLOOD_BINDING_COUNT 32
 +
@@ -337,6 +358,7 @@ new file mode 100644
 +    binding->intent.desired_form = form;
 +    binding->phase = FLOOD_READY;
 +    binding->enabled = TRUE;
++    surface_trace("bind", actor_index, form, 0);
 +    last_tick = game_time_get();
 +    return TRUE;
 +}
@@ -464,7 +486,10 @@ new file mode 100644
 +            placement.position.z -= definition->biped.collision_radius;
 +    }
 +    memset(&zero, 0, sizeof(zero));
-+    radius = definition->biped.collision_radius - _real_epsilon;
++    /* A biped already touching a plane can be inside the 1/4096 WU
++       collision tolerance. Only shrink the overlap probe, never the body. */
++    radius = definition->biped.collision_radius;
++    radius -= radius > 0.002f ? 0.001f : _real_epsilon;
 +    if (collision_test_pill(_collision_test_for_bipeds_living_flags, &base, &zero, radius, old_body->unit, &collision))
 +        return FALSE;
 +    *new_unit = object_new(&placement);
@@ -600,6 +625,79 @@ new file mode 100644
 +        unit->unit.player_index != NONE : prop->enemy);
 +}
 +
++static int clear_needle_ray(long unit_index, long target, const real_point3d *start,
++    const real_vector3d *ray)
++{
++    struct collision_result hit;
++    hit.object_index = NONE;
++    return !collision_test_vector(_collision_test_for_line_of_sight_flags, start, ray, unit_index, &hit) ||
++        hit.object_index == target;
++}
++
++int flood_pureform_aim(long actor_index, long unit_index, float speed_per_tick,
++    struct pf_vec3 *origin, struct pf_vec3 *direction, long *target_index)
++{
++    struct flood_binding *binding = binding_get(actor_index);
++    struct actor_datum *actor;
++    struct prop_datum *prop;
++    struct unit_datum *target;
++    real_point3d start;
++    real_vector3d direct, aim, velocity;
++    real height, radius, length, ticks;
++    int step;
++    if (!binding || binding->form != PF_RANGED || binding->phase != FLOOD_READY ||
++        binding->cover_active || binding->unit_index != unit_index ||
++        game_connection() != _game_connection_local || !live_body(actor_index, unit_index) ||
++        !(speed_per_tick > _real_epsilon && speed_per_tick <= REAL_MAX))
++        return FALSE;
++    actor = actor_try_and_get(actor_index);
++    if (!actor || form_get(binding, actor->meta.variant_definition_index) != PF_RANGED)
++        return FALSE;
++    prop = prop_try_and_get(actor->target.target_prop_index);
++    if (!valid_target(binding, prop, FALSE) || !prop->enemy || prop->unit_index == unit_index)
++        return FALSE;
++    target = unit_try_and_get(prop->unit_index);
++    /* A camera projected onto an animated hand marker can lie past a close
++       target, or inside a supporting wall. The spherical body's center is
++       inside the playable volume on all three kinds of support. */
++    biped_get_physics_pill(unit_index, &start, &height, &radius);
++    start.z += height * 0.5f;
++    vector_from_points3d(&start, &prop->center_of_mass, &direct);
++    length = dot_product3d(&direct, &direct);
++    if (!(length > _real_epsilon * _real_epsilon && length <= REAL_MAX) ||
++        !clear_needle_ray(unit_index, prop->unit_index, &start, &direct))
++        return FALSE;
++    aim = direct;
++    velocity = target->object.translational_velocity;
++    /* Positions are world space, velocities per tick. Iteratively lead a
++       moving target, retaining direct aim when the lead crosses cover. */
++    length = dot_product3d(&velocity, &velocity);
++    if (length > 0.0f && length < speed_per_tick * speed_per_tick)
++    {
++        for (step = 0; step < 3; ++step)
++        {
++            ticks = normalize3d(&aim) / speed_per_tick;
++            aim.i = direct.i + ticks * velocity.i;
++            aim.j = direct.j + ticks * velocity.j;
++            aim.k = direct.k + ticks * velocity.k;
++        }
++        length = dot_product3d(&aim, &aim);
++        if (!(length > _real_epsilon * _real_epsilon && length <= REAL_MAX) ||
++            !clear_needle_ray(unit_index, prop->unit_index, &start, &aim))
++            aim = direct;
++    }
++    if (!(normalize3d(&aim) > _real_epsilon))
++        return FALSE;
++    origin->x = start.x;
++    origin->y = start.y;
++    origin->z = start.z;
++    direction->x = aim.i;
++    direction->y = aim.j;
++    direction->z = aim.k;
++    *target_index = prop->unit_index;
++    return TRUE;
++}
++
 +static void automatic_form_decision(struct flood_binding *binding, struct actor_datum *actor)
 +{
 +    struct prop_datum *prop;
@@ -609,6 +707,9 @@ new file mode 100644
 +        return;
 +    if (binding->form == PF_RANGED && binding->config.automatic_ranged_proximity)
 +    {
++        struct biped_datum *body = live_body(binding->actor_index, binding->unit_index);
++        if (!body || (binding->config.keep_ranged_on_perch && body_motor(body) != PF_GROUND))
++            return;
 +        prop = prop_try_and_get(actor->target.target_prop_index);
 +        if (!valid_target(binding, prop, FALSE))
 +            return;
@@ -717,6 +818,15 @@ new file mode 100644
 +        control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
 +        control->control_flags &= ~FLAG(_unit_control_jump_bit);
 +    }
++    if (binding->phase != FLOOD_READY)
++    {
++        /* Don't let a charge push the body off its perch during the two
++           animation clips. Keep the physics update and root motion alive. */
++        control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++        control->control_flags &= ~(FLAG(_unit_control_jump_bit) | FLAG(_unit_control_weapon_primary_trigger_bit));
++        control->primary_trigger = 0.0f;
++        return;
++    }
 +    if (binding->cover_active && binding->form == PF_RANGED && binding->phase == FLOOD_READY &&
 +        binding->intent.pending_form == PF_NONE)
 +    {
@@ -750,9 +860,14 @@ new file mode 100644
 +            &binding->navigation_path, &trial) || binding->navigation_path.failed)
 +        {
 +            binding->next_perch_search = game_time_get() + TICKS_PER_SECOND / 2;
++            surface_trace("retry", actor_index, binding->form, (int)body->biped.support_surface_index);
 +            return;
 +        }
++        if (binding->navigation_path.reached || game_time_get() % TICKS_PER_SECOND == 0)
++            surface_trace(binding->navigation_path.reached ? "perch" : "move", actor_index,
++                (int)body->biped.support_surface_index, (int)(100 * body->biped.ground_plane.n.k));
 +        control->throttle = trial.throttle;
++        control->control_flags &= ~FLAG(_unit_control_jump_bit);
 +        if (!binding->navigation_path.reached)
 +            return;
 +        target = PF_RANGED;
@@ -856,6 +971,7 @@ new file mode 100644
 +    previous_form = binding->form;
 +    result = pf_replace_body(actor_index, binding->target_form,
 +        binding->config.variants[binding->target_form], &ops, binding);
++    surface_trace("handover", actor_index, binding->target_form, result);
 +    binding->last_error = result == PF_HANDOVER_OK ? FLOOD_NO_ERROR : result;
 +    binding->phase = FLOOD_READY;
 +    if (result != PF_HANDOVER_OK)
@@ -893,6 +1009,9 @@ new file mode 100644
 +
 +void flood_pureform_reset(void)
 +{
++#ifdef __ANDROID__
++    surface_records = 0;
++#endif
 +    memset(bindings, 0, sizeof(bindings));
 +    flood_test_profile_reset();
 +    last_tick = 0;
@@ -901,7 +1020,7 @@ diff --git a/port/linux/game/flood_pureform.h b/port/linux/game/flood_pureform.h
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,66 @@
 +#ifndef FLOOD_PUREFORM_OPENCE_H
 +#define FLOOD_PUREFORM_OPENCE_H
 +
@@ -931,6 +1050,7 @@ new file mode 100644
 +    int damage_target_policy;
 +    struct pf_damage_properties distance_damage;
 +    int automatic_ranged_proximity;
++    int keep_ranged_on_perch;
 +    float proximity_threshold;
 +    int automatic_ranged_cover;
 +    int automatic_stalker_damage;
@@ -958,6 +1078,9 @@ new file mode 100644
 +int flood_pureform_request(long actor_index, int target_form, int force);
 +int flood_pureform_status(long actor_index, int *form, int *error);
 +int flood_pureform_pending(long actor_index);
++/* Called only at emission, after CE has selected a target and scheduled a shot. */
++int flood_pureform_aim(long actor_index, long unit_index, float speed_per_tick,
++    struct pf_vec3 *origin, struct pf_vec3 *direction, long *target_index);
 +void flood_pureform_control(long actor_index, struct unit_control_data *control);
 +void flood_pureform_actor_tick(long actor_index);
 +void flood_pureform_animation_finished(long unit_index, long graph_index, short animation_index);
@@ -968,7 +1091,7 @@ diff --git a/port/linux/game/flood_surface_navigation.c b/port/linux/game/flood_
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_surface_navigation.c
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,640 @@
 +/* Surface navigation authored for the OpenCE adapter. The edge-ring convention,
 +   signed plane designators and steering basis follow the pinned OpenCE sources.
 +   This is a new bounded planner, not a reconstruction of Halo 3's pathfinder. */
@@ -987,6 +1110,7 @@ new file mode 100644
 +
 +#define FLOOD_SURFACE_SEARCH_LIMIT 48
 +#define FLOOD_SURFACE_EDGE_LIMIT 8
++#define FLOOD_PERCH_HISTORY 32
 +
 +struct surface_node {
 +    long surface;
@@ -997,6 +1121,68 @@ new file mode 100644
 +    real_point3d center;
 +    real_point3d portal;
 +};
++
++/* A progress sample is only meaningful for consecutive controls of the same
++   actor and body. Never retain BSP or object pointers across ticks. */
++struct perch_progress {
++    long actor;
++    long unit;
++    long tick;
++    long last_improvement;
++    long started;
++    real remaining;
++    int active;
++};
++
++static int perch_stalled(long actor, long unit, real remaining)
++{
++    static struct perch_progress history[FLOOD_PERCH_HISTORY];
++    struct perch_progress *sample;
++    long tick = game_time_get();
++    int i;
++    for (i = 0; i < FLOOD_PERCH_HISTORY; ++i)
++    {
++        sample = &history[i];
++        if (sample->active && (tick < sample->tick || tick - sample->tick > 2))
++            sample->active = FALSE;
++        if (sample->active && sample->actor == actor && sample->unit == unit)
++        {
++            /* A reset can reuse both salted handles at exactly the first
++               sample tick. An incompatible distance on replay is a fresh
++               route, not a stall. Preserve duplicate controls in one tick. */
++            if (tick == sample->tick && remaining > sample->remaining + 0.04f)
++            {
++                sample->remaining = remaining;
++                sample->last_improvement = sample->started = tick;
++            }
++            sample->tick = tick;
++            if (remaining < sample->remaining - 0.04f)
++            {
++                sample->remaining = remaining;
++                sample->last_improvement = tick;
++            }
++            if (tick - sample->last_improvement >= 2 * TICKS_PER_SECOND ||
++                tick - sample->started >= 12 * TICKS_PER_SECOND)
++            {
++                sample->active = FALSE;
++                return TRUE;
++            }
++            return FALSE;
++        }
++    }
++    for (i = 0; i < FLOOD_PERCH_HISTORY; ++i)
++        if (!history[i].active)
++        {
++            sample = &history[i];
++            sample->active = TRUE;
++            sample->actor = actor;
++            sample->unit = unit;
++            sample->tick = sample->last_improvement = sample->started = tick;
++            sample->remaining = remaining;
++            break;
++        }
++    return FALSE;
++}
 +
 +static int finite_point(const real_point3d *p)
 +{
@@ -1040,8 +1226,9 @@ new file mode 100644
 +    if (!VALID_INDEX(index, bsp->surfaces.count))
 +        return FALSE;
 +    surface = TAG_BLOCK_GET_ELEMENT(&bsp->surfaces, index, struct collision_surface);
-+    /* Breakable and double-sided geometry needs additional state; do not route over it. */
-+    if (surface->flags || surface->breakable_surface_index != 255)
++    /* bipeds.c: bit 2 explicitly marks a climbable surface. The other
++       supported flags denote two-sided, invisible or breakable faces. */
++    if (surface->flags & ~FLAG(2))
 +        return FALSE;
 +    plane_index = surface->plane_designator & 0x7ffffffful;
 +    if (!VALID_INDEX(plane_index, bsp->bsp3d.planes.count))
@@ -1111,11 +1298,50 @@ new file mode 100644
 +    out->z = point->z + normal->k * offset;
 +}
 +
++/* Find a high point inside the face when the polygon center is too low or
++   occluded. Interpolate towards the highest edge, retaining room for the
++   new form. The support ray and sphere test still decide admissibility. */
++static int upper_sample(const struct collision_bsp *bsp, const long *ring, int count,
++    const real_point3d *center, real inset, real_point3d *out)
++{
++    struct collision_edge *edge;
++    struct collision_vertex *a, *b;
++    real_point3d high;
++    real z, span, fraction;
++    int i;
++    high = *center;
++    for (i = 0; i < count; ++i)
++    {
++        edge = TAG_BLOCK_GET_ELEMENT(&bsp->edges, ring[i], struct collision_edge);
++        a = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, edge->vertex_indices[0], struct collision_vertex);
++        b = TAG_BLOCK_GET_ELEMENT(&bsp->vertices, edge->vertex_indices[1], struct collision_vertex);
++        z = (a->point.z + b->point.z) * 0.5f;
++        if (z > high.z)
++        {
++            high.x = (a->point.x + b->point.x) * 0.5f;
++            high.y = (a->point.y + b->point.y) * 0.5f;
++            high.z = z;
++        }
++    }
++    span = distance3d(center, &high);
++    if (!(span > inset))
++        return FALSE;
++    fraction = inset / span;
++    out->x = high.x + (center->x - high.x) * fraction;
++    out->y = high.y + (center->y - high.y) * fraction;
++    out->z = high.z + (center->z - high.z) * fraction;
++    return TRUE;
++}
++
 +static int segment_clear(long unit, const real_point3d *from, const real_point3d *to, real radius)
 +{
 +    real_vector3d displacement;
 +    struct collision_result hit;
 +    vector_from_points3d(from, to, &displacement);
++    /* A sphere supported by the BSP starts tangent to its plane. Leave
++       room for the BSP pill epsilon (1/4096) without moving the actor. */
++    if (radius > 0.002f)
++        radius -= 0.001f;
 +    return !collision_test_pill(_collision_test_for_bipeds_living_flags, from, &displacement,
 +        radius, unit, &hit);
 +}
@@ -1132,6 +1358,7 @@ new file mode 100644
 +    if (!(distance >= settings->ranged_min_distance && distance <= settings->ranged_max_distance))
 +        return FALSE;
 +    vector_from_points3d(point, &target->body_position, &sight);
++    hit.object_index = NONE;
 +    return !collision_test_vector(_collision_test_for_line_of_sight_flags, point, &sight, unit, &hit) ||
 +        hit.object_index == target->unit_index;
 +}
@@ -1143,11 +1370,12 @@ new file mode 100644
 +    probe.i = -node->plane.n.i * depth;
 +    probe.j = -node->plane.n.j * depth;
 +    probe.k = -node->plane.n.k * depth;
++    /* The structure-only branch does not write collision_result.object_index. */
 +    return collision_test_vector(FLAG(_collision_test_structure_bit), point, &probe, unit, &hit) &&
-+        hit.object_index == NONE && hit.surface_index == node->surface;
++        hit.surface_index == node->surface;
 +}
 +
-+static int steer(const struct biped_datum *body, const real_point3d *origin,
++static int steer(const struct biped_datum *body, int simple_creature, const real_point3d *origin,
 +    const real_point3d *waypoint, real throttle, struct unit_control_data *control)
 +{
 +    real_vector3d forward;
@@ -1156,7 +1384,9 @@ new file mode 100644
 +    real_vector3d normal;
 +    real dot;
 +    normal = body->biped.ground_plane.n;
-+    forward = body->unit.aiming_vector;
++    /* Mirror biped_update_movement: a simple creature moves relative to its
++       body, even when tracking a target in a completely different direction. */
++    forward = simple_creature ? body->object.forward : body->unit.aiming_vector;
 +    cross_product3d(&normal, &forward, &left);
 +    if (normalize3d(&left) == 0.0f)
 +    {
@@ -1209,6 +1439,7 @@ new file mode 100644
 +    real_point3d safe_waypoint;
 +    real_point3d goal_point;
 +    real_point3d destination_center;
++    real_point3d sample_from;
 +    real_vector3d bisector;
 +    real edge_length;
 +    real radius;
@@ -1218,6 +1449,9 @@ new file mode 100644
 +    real destination_center_shift;
 +    real candidate_cost;
 +    real best_cost;
++    real goal_cost;
++    real goal_score;
++    real score;
 +    long ring[FLOOD_SURFACE_EDGE_LIMIT];
 +    long candidate_ring[FLOOD_SURFACE_EDGE_LIMIT];
 +    long adjacent;
@@ -1232,6 +1466,11 @@ new file mode 100644
 +    int j;
 +    int known;
 +    int destination_climbs;
++    int simple_creature;
++    int seek_perch;
++    int sample;
++    int extra_sample;
++    int can_morph_here;
 +    if (!settings || !settings->enabled || !flood_surface_settings_valid(settings) ||
 +        !path || !control || pending_form < PF_RANGED || pending_form > PF_TANK)
 +        return FALSE;
@@ -1246,6 +1485,7 @@ new file mode 100644
 +    if (!TEST_FLAG(definition->biped.flags, _biped_climbs_anything_bit))
 +        return FALSE;
 +    radius = definition->biped.collision_radius;
++    simple_creature = TEST_FLAG(definition->unit.flags, _unit_simple_creature_bit);
 +    destination_center_shift = TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit) ? 0.0f : -radius;
 +    variant = actor_variant_definition_get(destination_variant);
 +    definition = biped_definition_get(variant->unit_reference.index);
@@ -1273,6 +1513,7 @@ new file mode 100644
 +        target = NULL;
 +    if (pending_form == PF_RANGED && !target)
 +        return FALSE;
++    seek_perch = settings->seek_perch && pending_form == PF_RANGED;
 +    memset(path, 0, sizeof(*path));
 +    path->uncovering = TRUE;
 +    control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
@@ -1280,6 +1521,8 @@ new file mode 100644
 +    nodes[0].cost = 0.0f;
 +    nodes[0].center = origin;
 +    goal = -1;
++    goal_cost = goal_score = REAL_MAX;
++    can_morph_here = FALSE;
 +    count = 1;
 +    for (j = 0; j < FLOOD_SURFACE_SEARCH_LIMIT; ++j)
 +    {
@@ -1290,39 +1533,103 @@ new file mode 100644
 +            {
 +                current = i; best_cost = nodes[i].cost;
 +            }
-+        if (current < 0)
++        if (current < 0 || best_cost >= goal_score)
 +            break;
 +        nodes[current].closed = TRUE;
 +        if (!surface_read(bsp, nodes[current].surface, &candidate, ring, &ring_count))
 +            continue;
-+        if (current == 0)
-+            to = origin;
++        /* On first wall contact the feet are still level with the floor.
++           Also evaluate the interior of this face as a movement goal. */
++        if (!current)
++            sample_from = origin;
 +        else
-+            offset_point(&candidate.center, &candidate.plane.n, offset, &to);
-+        destination_center = to;
-+        destination_center.z += destination_center_shift;
-+        if (candidate.plane.n.k <= 0.71f && destination_climbs)
-+            offset_point(&to, &candidate.plane.n, destination_radius - radius, &destination_center);
-+        if (surface_supported(unit_index, &to, &candidate, offset + settings->clearance_margin) &&
++            offset_point(&nodes[current].center, &candidate.plane.n, offset, &sample_from);
++        extra_sample = seek_perch && candidate.plane.n.k <= 0.71f;
++        for (sample = 0; sample <= (extra_sample ? (current ? 1 : 2) : 0); ++sample)
++        {
++            if (!sample)
++                to = sample_from;
++            else if (candidate.plane.n.k > -0.71f && (current || sample == 2))
++            {
++                if (!upper_sample(bsp, ring, ring_count, &candidate.center,
++                    offset + destination_radius, &to))
++                    continue;
++                offset_point(&to, &candidate.plane.n, offset, &to);
++            }
++            else
++            {
++                /* On reaching the ceiling the new body may be too wide
++                   against the wall. Step inward before trying to morph. */
++                real span;
++                real fraction;
++                offset_point(&candidate.center, &candidate.plane.n, offset, &to);
++                if (candidate.plane.n.k < -0.71f && !current && sample == 1)
++                {
++                    span = distance3d(&origin, &to);
++                    if (span > offset + destination_radius)
++                    {
++                        fraction = (offset + destination_radius) / span;
++                        to.x = origin.x + (to.x - origin.x) * fraction;
++                        to.y = origin.y + (to.y - origin.y) * fraction;
++                        to.z = origin.z + (to.z - origin.z) * fraction;
++                    }
++                }
++            }
++            if (seek_perch && (candidate.plane.n.k > 0.71f ||
++                (candidate.plane.n.k > -0.71f && to.z < target->body_position.z + 0.65f)))
++                continue;
++            candidate_cost = nodes[current].cost + (sample ? distance3d(&sample_from, &to) : 0.0f);
++            if (candidate_cost > settings->maximum_distance ||
++                (sample && !segment_clear(unit_index, &sample_from, &to, radius)))
++                continue;
++            destination_center = to;
++            destination_center.z += destination_center_shift;
++            if (candidate.plane.n.k <= 0.71f && destination_climbs)
++                offset_point(&to, &candidate.plane.n, destination_radius - radius, &destination_center);
++            if (surface_supported(unit_index, &to, &candidate, offset + settings->clearance_margin) &&
 +            (destination_climbs || candidate.plane.n.k > 0.71f) &&
 +            (pending_form == PF_TANK ? candidate.plane.n.k > 0.71f :
-+            ((!settings->seek_perch || candidate.plane.n.k <= 0.71f) &&
-+             firing_position(unit_index, &to, target, settings))) &&
-+            segment_clear(unit_index, &destination_center, &destination_center, destination_radius))
-+        {
-+            goal = current; goal_point = to; break;
++                firing_position(unit_index, &destination_center, target, settings)) &&
++                segment_clear(unit_index, &destination_center, &destination_center, destination_radius))
++            {
++                if (!current && !sample)
++                    can_morph_here = TRUE;
++                /* Prefer a nearby ceiling, but keep the closest usable high
++                   wall when the ceiling is blocked or would be a long detour. */
++                score = candidate_cost;
++                if (seek_perch && candidate.plane.n.k > -0.71f)
++                    score += 6.0f;
++                if (score < goal_score)
++                {
++                    goal = current;
++                    goal_point = to;
++                    goal_cost = candidate_cost;
++                    goal_score = score;
++                }
++                break;
++            }
 +        }
++        if (goal_score <= best_cost)
++            break;
 +        for (i = 0; i < ring_count; ++i)
 +        {
 +            edge = TAG_BLOCK_GET_ELEMENT(&bsp->edges, ring[i], struct collision_edge);
 +            side = edge->surface_indices[0] == nodes[current].surface ? 0 : 1;
 +            adjacent = edge->surface_indices[1 - side];
++            known = -1;
++            for (next = 0; next < count; ++next)
++                if (nodes[next].surface == adjacent)
++                {
++                    known = next; break;
++                }
++            if (known >= 0 && nodes[known].closed)
++                continue;
 +            memset(&candidate, 0, sizeof(candidate));
 +            if (!surface_read(bsp, adjacent, &candidate, candidate_ring, &candidate_count))
 +                continue;
-+            for (known = 0; known < candidate_count && candidate_ring[known] != ring[i]; ++known)
++            for (next = 0; next < candidate_count && candidate_ring[next] != ring[i]; ++next)
 +                ;
-+            if (known == candidate_count)
++            if (next == candidate_count)
 +                continue;
 +            /* Opposed faces do not define a traversable fold. */
 +            if (dot_product3d(&nodes[current].plane.n, &candidate.plane.n) < -0.01f)
@@ -1342,6 +1649,23 @@ new file mode 100644
 +            bisector.k = nodes[current].plane.n.k + candidate.plane.n.k;
 +            /* For a 90 degree inner corner the radius offset must clear both planes. */
 +            edge_length = 1.0f + dot_product3d(&nodes[current].plane.n, &candidate.plane.n);
++            if (edge_length < 0.001f)
++                continue;
++            /* A single ceiling polygon can span the whole room. Choose a
++               perch just inside its edge. Charging for a trip to its centroid
++               would always make the first wall cheaper in the circular lab. */
++            if (seek_perch && candidate.plane.n.k < -0.71f)
++            {
++                real inset = radius + destination_radius + 2.0f * settings->clearance_margin;
++                real span = distance3d(&portal, &candidate.center);
++                if (span > inset)
++                {
++                    real fraction = inset / span;
++                    candidate.center.x = portal.x + fraction * (candidate.center.x - portal.x);
++                    candidate.center.y = portal.y + fraction * (candidate.center.y - portal.y);
++                    candidate.center.z = portal.z + fraction * (candidate.center.z - portal.z);
++                }
++            }
 +            offset_point(&portal, &bisector, offset / edge_length, &portal);
 +            if (current == 0)
 +                from = origin;
@@ -1349,18 +1673,11 @@ new file mode 100644
 +                offset_point(&nodes[current].center, &nodes[current].plane.n, offset, &from);
 +            offset_point(&candidate.center, &candidate.plane.n, offset, &to);
 +            candidate_cost = nodes[current].cost + distance3d(&from, &portal) + distance3d(&portal, &to);
-+            if (!(candidate_cost <= settings->maximum_distance) ||
++            if (!(candidate_cost <= settings->maximum_distance && candidate_cost < goal_score) ||
++                (known >= 0 && nodes[known].cost <= candidate_cost) ||
 +                !surface_supported(unit_index, &to, &candidate, offset + settings->clearance_margin) ||
 +                !segment_clear(unit_index, &from, &portal, radius) ||
 +                !segment_clear(unit_index, &portal, &to, radius))
-+                continue;
-+            known = -1;
-+            for (next = 0; next < count; ++next)
-+                if (nodes[next].surface == adjacent)
-+                {
-+                    known = next; break;
-+                }
-+            if (known >= 0 && nodes[known].cost <= candidate_cost)
 +                continue;
 +            if (known < 0)
 +            {
@@ -1378,27 +1695,40 @@ new file mode 100644
 +        path->failed = TRUE;
 +        return TRUE;
 +    }
-+    path->distance = nodes[goal].cost;
-+    if (goal == 0 && distance3d(&origin, &goal_point) <= settings->arrival_distance)
++    path->distance = goal_cost;
++    if (goal == 0 && can_morph_here)
 +    {
 +        path->reached = TRUE;
 +        path->tank_path_ready = pending_form == PF_TANK && body->biped.ground_plane.n.k > 0.71f;
 +        return TRUE;
 +    }
++    if (seek_perch && perch_stalled(actor_index, unit_index, goal_cost))
++    {
++        /* If the last seam is impassable use the verified wall perch.
++           Otherwise release steering to the native AI before retrying. */
++        path->reached = can_morph_here;
++        path->failed = !can_morph_here;
++        if (can_morph_here)
++            path->distance = 0.0f;
++        return TRUE;
++    }
 +    next = goal;
 +    while (nodes[next].parent > 0)
 +        next = nodes[next].parent;
-+    waypoint = nodes[next].portal;
++    waypoint = next ? nodes[next].portal : goal_point;
 +    safe_waypoint = waypoint;
 +    /* Probe a clear center path, but steer into contact at the seam. Stopping at
 +       radius+margin above the next face would never change physical support. */
-+    if (distance3d(&origin, &waypoint) <= settings->arrival_distance)
++    if (next && distance3d(&origin, &waypoint) <= settings->arrival_distance)
 +    {
 +        offset_point(&nodes[next].center, &nodes[next].plane.n, offset, &safe_waypoint);
-+        waypoint = nodes[next].center;
++        if (dot_product3d(&nodes[0].plane.n, &nodes[next].plane.n) < 0.95f)
++            offset_point(&origin, &nodes[next].plane.n, -offset, &waypoint);
++        else
++            waypoint = nodes[next].center;
 +    }
 +    if (!segment_clear(unit_index, &origin, &safe_waypoint, radius) ||
-+        !steer(body, &origin, &waypoint, settings->throttle, control))
++        !steer(body, simple_creature, &origin, &waypoint, settings->throttle, control))
 +        path->failed = TRUE;
 +    return TRUE;
 +}
@@ -1436,7 +1766,7 @@ diff --git a/port/linux/game/flood_test_profile.c b/port/linux/game/flood_test_p
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_test_profile.c
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,150 @@
 +/* Explicit test opt-in, read from the game's working data directory.
 +   Palette slots and skeleton identities are authored offline; no tag-name matching. */
 +#include "cseries/cseries.h"
@@ -1544,7 +1874,10 @@ new file mode 100644
 +    profile.distance_damage.morph_seconds = 0.35f;
 +    profile.distance_damage.reset_seconds = 0.2f;
 +    profile.automatic_ranged_proximity = TRUE;
-+    profile.proximity_threshold = 2.0f;
++    profile.keep_ranged_on_perch = TRUE;
++    /* Stay on the gun at short range. Only consider changing to the melee
++       form on actual ground at contact distance. */
++    profile.proximity_threshold = 0.55f;
 +    profile.automatic_ranged_cover = TRUE;
 +    profile.automatic_stalker_damage = TRUE;
 +    profile.stalker_damage_threshold = 0.2f;
@@ -1554,8 +1887,8 @@ new file mode 100644
 +    profile.surface_navigation.maximum_distance = 30.0f;
 +    profile.surface_navigation.arrival_distance = 0.2f;
 +    profile.surface_navigation.clearance_margin = 0.03f;
-+    profile.surface_navigation.ranged_min_distance = 4.0f;
-+    profile.surface_navigation.ranged_max_distance = 15.0f;
++    profile.surface_navigation.ranged_min_distance = 0.65f;
++    profile.surface_navigation.ranged_max_distance = 30.0f;
 +    profile.surface_navigation.throttle = 0.7f;
 +    profile_state = 1;
 +}
@@ -2158,7 +2491,15 @@ diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
 diff --git a/source/items/weapons.c b/source/items/weapons.c
 --- a/source/items/weapons.c
 +++ b/source/items/weapons.c
-@@ -731,7 +731,9 @@
+@@ -200,6 +200,7 @@
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "weapons.h"
+ 
+@@ -731,7 +732,9 @@
  		struct weapon_trigger *trigger = weapon_trigger_get(weapon, trigger_index);
  		struct weapon_trigger_definition *trigger_definition = TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, trigger_index, struct weapon_trigger_definition);
  
@@ -2169,3 +2510,28 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
  		match_assert_valid_real_normal3d("c:\\halo\\SOURCE\\items\\weapons.c", 1301, result_aim_vector);
  
  		result = TRUE;
+@@ -2561,6 +2564,24 @@
+ 			origin= markers[marker_index].matrix.position;
+ 		}
+ 
++		if (!mcc_ray && trigger_index == 0 && unit && unit->unit.player_index == NONE &&
++			unit->unit.gunner_object_index == NONE && unit->unit.actor_index != NONE)
++		{
++			struct pf_vec3 start, ray;
++			if (flood_pureform_aim(unit->unit.actor_index, owner_object_index, 30.0f / TICKS_PER_SECOND,
++				&start, &ray, &target_object_index))
++			{
++				origin.x = start.x;
++				origin.y = start.y;
++				origin.z = start.z;
++				forward.i = ray.x;
++				forward.j = ray.y;
++				forward.k = ray.z;
++				error = 0.0f;
++				velocity = 0.0f;
++			}
++		}
++
+ 		if (trigger_index==0 && weapon->weapon.alternate_shots_loaded>0)
+ 		{
+ 			struct weapon_trigger_definition *secondary_trigger_definition= TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, 1, struct weapon_trigger_definition);
