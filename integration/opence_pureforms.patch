@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,779 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -146,6 +146,7 @@ new file mode 100644
 +#define FLOOD_BINDING_COUNT 32
 +
 +struct flood_binding {
++    long next_perch_search;
 +    int enabled;
 +    long actor_index;
 +    long unit_index;
@@ -449,6 +450,19 @@ new file mode 100644
 +    /* (an ordinary AI biped's physics pill is a sphere; see biped_get_physics_pill) */
 +    if (!TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit))
 +        base.z += definition->biped.collision_radius;
++    if (source->biped.support_surface_index != NONE && source->biped.ground_plane.n.k <= 0.71f &&
++        TEST_FLAG(definition->biped.flags, _biped_climbs_anything_bit))
++    {
++        real height, old_radius;
++        real_vector3d n = source->biped.ground_plane.n;
++        biped_get_physics_pill(old_body->unit, &base, &height, &old_radius);
++        base.x += n.i * (definition->biped.collision_radius - old_radius);
++        base.y += n.j * (definition->biped.collision_radius - old_radius);
++        base.z += n.k * (definition->biped.collision_radius - old_radius);
++        placement.position = base;
++        if (!TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit))
++            placement.position.z -= definition->biped.collision_radius;
++    }
 +    memset(&zero, 0, sizeof(zero));
 +    radius = definition->biped.collision_radius - _real_epsilon;
 +    if (collision_test_pill(_collision_test_for_bipeds_living_flags, &base, &zero, radius, old_body->unit, &collision))
@@ -698,6 +712,11 @@ new file mode 100644
 +    binding = binding_get(actor_index);
 +    if (!binding)
 +        return;
++    if (binding->form == PF_RANGED)
++    {
++        control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++        control->control_flags &= ~FLAG(_unit_control_jump_bit);
++    }
 +    if (binding->cover_active && binding->form == PF_RANGED && binding->phase == FLOOD_READY &&
 +        binding->intent.pending_form == PF_NONE)
 +    {
@@ -710,18 +729,55 @@ new file mode 100644
 +        return;
 +    binding->navigation_ready = FALSE;
 +    target = binding->intent.pending_form;
-+    if (target == PF_NONE)
-+        return;
 +    body = live_body(actor_index, binding->unit_index);
 +    actor = actor_try_and_get(actor_index);
 +    if (!body || !actor || form_get(binding, actor->meta.variant_definition_index) != binding->form)
 +        return;
-+    control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
-+    if (binding->phase != FLOOD_READY || binding->delay_ticks > 0)
-+        return;
-+    binding->navigation_ready = flood_surface_navigate(actor_index, binding->unit_index,
-+        target, binding->config.variants[target], &binding->config.surface_navigation,
-+        &binding->navigation_path, control);
++    if (target == PF_NONE)
++    {
++        struct prop_datum *prop;
++        struct unit_control_data trial;
++        if (!binding->config.surface_navigation.seek_perch || binding->form != PF_STALKER ||
++            binding->phase != FLOOD_READY || game_time_get() < binding->next_perch_search ||
++            !morph_allowed(binding, PF_RANGED, FALSE, FALSE))
++            return;
++        prop = prop_try_and_get(actor->target.target_prop_index);
++        if (!valid_target(binding, prop, FALSE) || !prop->enemy || prop->unit_index == binding->unit_index)
++            return;
++        trial = *control;
++        if (!flood_surface_navigate(actor_index, binding->unit_index, PF_RANGED,
++            binding->config.variants[PF_RANGED], &binding->config.surface_navigation,
++            &binding->navigation_path, &trial) || binding->navigation_path.failed)
++        {
++            binding->next_perch_search = game_time_get() + TICKS_PER_SECOND / 2;
++            return;
++        }
++        control->throttle = trial.throttle;
++        if (!binding->navigation_path.reached)
++            return;
++        target = PF_RANGED;
++        if (!pf_set_pending_form(&binding->intent, target, FALSE, 0, FALSE))
++            return;
++        binding->navigation_ready = TRUE;
++    }
++    else
++    {
++        struct flood_surface_settings settings = binding->config.surface_navigation;
++        settings.seek_perch = FALSE;
++        control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++        if (binding->phase != FLOOD_READY || binding->delay_ticks > 0)
++            return;
++        binding->navigation_ready = flood_surface_navigate(actor_index, binding->unit_index,
++            target, binding->config.variants[target], &settings, &binding->navigation_path, control);
++        if (binding->form == PF_RANGED)
++            control->throttle.i = control->throttle.j = control->throttle.k = 0.0f;
++        if (target == PF_RANGED && binding->form == PF_STALKER &&
++            (!binding->navigation_ready || binding->navigation_path.failed))
++        {
++            pf_clear_pending_form(&binding->intent);
++            return;
++        }
++    }
 +    binding->navigation_tick = game_time_get();
 +    binding->navigation_unit = binding->unit_index;
 +    binding->navigation_intent = target;
@@ -912,11 +968,12 @@ diff --git a/port/linux/game/flood_surface_navigation.c b/port/linux/game/flood_
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_surface_navigation.c
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,433 @@
 +/* Surface navigation authored for the OpenCE adapter. The edge-ring convention,
 +   signed plane designators and steering basis follow the pinned OpenCE sources.
 +   This is a new bounded planner, not a reconstruction of Halo 3's pathfinder. */
 +#include "cseries/cseries.h"
++#include "game/game.h"
 +#include "ai/actors.h"
 +#include "ai/actor_definitions.h"
 +#include "ai/props.h"
@@ -1244,10 +1301,13 @@ new file mode 100644
 +            offset_point(&candidate.center, &candidate.plane.n, offset, &to);
 +        destination_center = to;
 +        destination_center.z += destination_center_shift;
++        if (candidate.plane.n.k <= 0.71f && destination_climbs)
++            offset_point(&to, &candidate.plane.n, destination_radius - radius, &destination_center);
 +        if (surface_supported(unit_index, &to, &candidate, offset + settings->clearance_margin) &&
 +            (destination_climbs || candidate.plane.n.k > 0.71f) &&
 +            (pending_form == PF_TANK ? candidate.plane.n.k > 0.71f :
-+            firing_position(unit_index, &to, target, settings)) &&
++            ((!settings->seek_perch || candidate.plane.n.k <= 0.71f) &&
++             firing_position(unit_index, &to, target, settings))) &&
 +            segment_clear(unit_index, &destination_center, &destination_center, destination_radius))
 +        {
 +            goal = current; goal_point = to; break;
@@ -1346,7 +1406,7 @@ diff --git a/port/linux/game/flood_surface_navigation.h b/port/linux/game/flood_
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_surface_navigation.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +#ifndef FLOOD_SURFACE_NAVIGATION_H
 +#define FLOOD_SURFACE_NAVIGATION_H
 +
@@ -1362,6 +1422,7 @@ new file mode 100644
 +    float ranged_min_distance;
 +    float ranged_max_distance;
 +    float throttle;
++    int seek_perch;
 +};
 +
 +/* A bounded search of the live collision BSP. No cached map pointers survive a query. */
@@ -1375,7 +1436,7 @@ diff --git a/port/linux/game/flood_test_profile.c b/port/linux/game/flood_test_p
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_test_profile.c
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,147 @@
 +/* Explicit test opt-in, read from the game's working data directory.
 +   Palette slots and skeleton identities are authored offline; no tag-name matching. */
 +#include "cseries/cseries.h"
@@ -1489,6 +1550,7 @@ new file mode 100644
 +    profile.stalker_damage_threshold = 0.2f;
 +    profile.stalker_morph_distance = 5.0f;
 +    profile.surface_navigation.enabled = TRUE;
++    profile.surface_navigation.seek_perch = TRUE;
 +    profile.surface_navigation.maximum_distance = 30.0f;
 +    profile.surface_navigation.arrival_distance = 0.2f;
 +    profile.surface_navigation.clearance_margin = 0.03f;
@@ -2083,14 +2145,27 @@ new file mode 100644
 diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
 --- a/source/ai/actor_looking.c
 +++ b/source/ai/actor_looking.c
-@@ -1105,6 +1105,10 @@
+@@ -1105,6 +1105,9 @@
  	{
  		real magnitude_squared = magnitude_squared3d(direction);
  
-+		/* Reject unusable target and prop look vectors before the debug assertion. */
 +		if ((specification->type == _direction_specification_target || specification->type == _direction_specification_prop) && !valid_realcmp(magnitude_squared, 1.0f))
 +			return FALSE;
 +
  		if (!valid_realcmp(magnitude_squared, 1.0f))
  		{
  			real magnitude = square_root(magnitude_squared);
+diff --git a/source/items/weapons.c b/source/items/weapons.c
+--- a/source/items/weapons.c
++++ b/source/items/weapons.c
+@@ -731,7 +731,9 @@
+ 		struct weapon_trigger *trigger = weapon_trigger_get(weapon, trigger_index);
+ 		struct weapon_trigger_definition *trigger_definition = TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, trigger_index, struct weapon_trigger_definition);
+ 
+-		projectile_aim(projectile_definition_get(trigger_definition->projectile.index), origin, target_point, NULL, NULL, NULL, NULL, lob, result_aim_vector, NULL, result_ticks, result_distance, result_linear);
++		if (!projectile_aim(projectile_definition_get(trigger_definition->projectile.index), origin, target_point, NULL, NULL, NULL, NULL, lob, result_aim_vector, NULL, result_ticks, result_distance, result_linear) ||
++			!valid_realcmp(magnitude_squared3d(result_aim_vector), 1.0f))
++			return FALSE;
+ 		match_assert_valid_real_normal3d("c:\\halo\\SOURCE\\items\\weapons.c", 1301, result_aim_vector);
+ 
+ 		result = TRUE;
