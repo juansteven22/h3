@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,923 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -855,13 +855,14 @@ new file mode 100644
 +        if (!valid_target(binding, prop, FALSE) || !prop->enemy || prop->unit_index == binding->unit_index)
 +            return;
 +        trial = *control;
-+        /* Prefer melee up close and a clear ground shot at long range.
-+           Keep the original surface search if the body will not fit. */
++        /* A clear distant target alone is not a reason to interrupt a climb.
++           Try a supported ground shot only after the perch search failed.
++           The local navigation query still tests visibility and clearance. */
 +        if (binding->config.keep_ranged_on_perch && body_motor(body) == PF_GROUND &&
 +            body->biped.support_surface_index != NONE)
 +        {
 +            real range = distance3d(&body->object.position, &prop->body_position);
-+            int choice = range < 2.2f ? PF_TANK : range > 9.f ? PF_RANGED : PF_NONE;
++            int choice = range < 2.2f ? PF_TANK : (range > 9.f && binding->navigation_path.failed) ? PF_RANGED : PF_NONE;
 +            if (choice != PF_NONE && morph_allowed(binding, choice, FALSE, FALSE))
 +            {
 +                struct flood_surface_settings local = binding->config.surface_navigation;
