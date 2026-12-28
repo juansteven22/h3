@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,923 @@
+@@ -0,0 +1,1067 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -168,6 +168,9 @@ new file mode 100644
 +
 +struct flood_binding {
 +    long next_perch_search;
++    long step_until, dodge_after, rethink_after;
++    int side, retries, lost_sight, pursuing;
++    real_vector3d step;
 +    int enabled;
 +    long actor_index;
 +    long unit_index;
@@ -698,6 +701,135 @@ new file mode 100644
 +    return TRUE;
 +}
 +
++/* CE adaptation. All time/distance thresholds here are tuning, not H3 constants.
++   Escape input lasts only a few ticks and never writes a position or velocity. */
++static int lateral_step(struct flood_binding *b, struct biped_datum *body,
++    const real_point3d *danger, int jump, int replace, struct unit_control_data *control)
++{
++    real_point3d center, end;
++    real_vector3d forward, left, travel, down;
++    real radius, height, sign, width;
++    struct collision_result hit;
++    int pass;
++    if (body_motor(body) != PF_GROUND || body->biped.support_surface_index == NONE ||
++        body->biped.ground_plane.n.k < 0.94f)
++        return FALSE;
++    forward = body->object.forward;
++    forward.k = 0.f;
++    if (!(normalize3d(&forward) > _real_epsilon)) return FALSE;
++    left.i = -forward.j; left.j = forward.i; left.k = 0.f;
++    biped_get_physics_pill(b->unit_index, &center, &height, &radius);
++    if (!(radius > 0.003f && radius < 2.f)) return FALSE;
++    width = radius - 0.002f;
++    sign = b->side ? 1.f : -1.f;
++    if (danger)
++        sign = ((danger->x-center.x)*left.i + (danger->y-center.y)*left.j > 0.f) ? -1.f : 1.f;
++    for (pass=0; pass<2; ++pass, sign=-sign)
++    {
++        travel.i = sign * left.i * 0.85f;
++        travel.j = sign * left.j * 0.85f;
++        travel.k = 0.f;
++        if (collision_test_pill(_collision_test_for_bipeds_living_flags, &center,
++            &travel, width, b->unit_index, &hit)) continue;
++        end = center;
++        end.x += travel.i; end.y += travel.j;
++        down.i = down.j = 0.f; down.k = -radius - 0.20f;
++        if (!collision_test_vector(FLAG(_collision_test_structure_bit), &end,
++            &down, b->unit_index, &hit) || hit.type != _collision_result_structure) continue;
++        if (jump)
++        {
++            travel.k = 0.55f;
++            if (collision_test_pill(_collision_test_for_bipeds_living_flags, &center,
++                &travel, width, b->unit_index, &hit)) continue;
++        }
++        b->side = sign < 0.f;
++        b->step.i = b->step.k = 0.f;
++        b->step.j = sign;
++        control->throttle = b->step;
++        if (jump) control->control_flags |= FLAG(_unit_control_jump_bit);
++        b->step_until = game_time_get() + (jump ? 7 : 10);
++        if (!replace) b->dodge_after = game_time_get() + (danger ? 18 : 32);
++        surface_trace(replace ? "relocate" : danger ? "grenade" : "dodge", b->actor_index, b->form, b->side);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static int avoid_threat(struct flood_binding *b, struct actor_datum *a,
++    struct biped_datum *body, struct unit_control_data *control)
++{
++    long now = game_time_get();
++    struct prop_datum *p;
++    const real_point3d *blast = NULL;
++    real_vector3d ray;
++    struct unit_datum *enemy;
++    if (!b->config.surface_navigation.seek_perch || b->form != PF_STALKER ||
++        b->phase != FLOOD_READY || b->intent.pending_form != PF_NONE ||
++        unit_is_playing_custom_animation(b->unit_index)) return FALSE;
++    if (a->danger_zone.danger_type == _actor_danger_zone_projectile &&
++        a->danger_zone.currently_perceived && !a->danger_zone.attached_to_us &&
++        a->danger_zone.danger_radius > 0.f &&
++        distance3d(&body->object.position, &a->danger_zone.predict_danger_position)
++            < a->danger_zone.danger_radius + 0.7f)
++        blast = &a->danger_zone.predict_danger_position;
++    if (now < b->step_until && body_motor(body) != PF_CLIMB)
++    {
++        control->throttle = b->step;
++        return TRUE;
++    }
++    if (now < b->dodge_after && (!blast || now + 18 < b->dodge_after)) return FALSE;
++    if (!blast)
++    {
++        p = prop_try_and_get(a->target.target_prop_index);
++        if (!valid_target(b,p,FALSE) || !p->enemy || !p->shooting || p->visible_ticks <= 0)
++            return FALSE;
++        enemy = unit_try_and_get(p->unit_index);
++        vector_from_points3d(&p->body_position, &a->input.position.body_position, &ray);
++        if (!(normalize3d(&ray) > 1.f) || dot_product3d(&ray, &enemy->unit.aiming_vector) < 0.95f)
++            return FALSE;
++    }
++    return lateral_step(b,body,blast,TRUE,FALSE,control);
++}
++
++/* Leave fixed positions after sustained loss of a shot. A tracking
++   delay and hold period keep contact changes from causing morph loops. */
++static void reconsider_position(struct flood_binding *b, struct actor_datum *a, long now)
++{
++    struct prop_datum *p;
++    struct biped_datum *body;
++    real_vector3d ray;
++    real range;
++    if (!b->config.surface_navigation.seek_perch || b->form == PF_STALKER ||
++        b->phase != FLOOD_READY || b->intent.pending_form != PF_NONE ||
++        b->delay_ticks || now < b->rethink_after || now % 6 != 0) return;
++    body = live_body(b->actor_index,b->unit_index);
++    if (!body || body_motor(body) == PF_AIRBORNE || unit_is_playing_custom_animation(b->unit_index)) return;
++    p = prop_try_and_get(a->target.target_prop_index);
++    if (!valid_target(b,p,FALSE) || !p->enemy)
++    {
++        if (b->pursuing) b->lost_sight += 6;
++        else return;
++    }
++    else
++    {
++        b->pursuing = TRUE;
++        vector_from_points3d(&a->input.position.body_position,&p->body_position,&ray);
++        range = distance3d(&a->input.position.body_position,&p->body_position);
++        if (!(range > 0.01f && range < REAL_MAX)) return;
++        if ((b->form == PF_TANK && range > 7.f && a->state.action != _actor_action_charge) ||
++            !clear_needle_ray(b->unit_index,p->unit_index,&a->input.position.body_position,&ray))
++            b->lost_sight += 6;
++        else b->lost_sight = 0;
++    }
++    if (b->lost_sight >= 60 && morph_allowed(b,PF_STALKER,FALSE,FALSE))
++    {
++        b->lost_sight = 0;
++        b->rethink_after = now + 45;
++        if (request_morph(b,PF_STALKER,FALSE,FALSE))
++            surface_trace("seek",b->actor_index,b->form,PF_STALKER);
++    }
++}
++
 +static void automatic_form_decision(struct flood_binding *binding, struct actor_datum *actor)
 +{
 +    struct prop_datum *prop;
@@ -843,6 +975,7 @@ new file mode 100644
 +    actor = actor_try_and_get(actor_index);
 +    if (!body || !actor || form_get(binding, actor->meta.variant_definition_index) != binding->form)
 +        return;
++    if (avoid_threat(binding,actor,body,control)) return;
 +    if (target == PF_NONE)
 +    {
 +        struct prop_datum *prop;
@@ -884,10 +1017,16 @@ new file mode 100644
 +            binding->config.variants[PF_RANGED], &binding->config.surface_navigation,
 +            &binding->navigation_path, &trial) || binding->navigation_path.failed)
 +        {
++            if (++binding->retries >= 3)
++            {
++                binding->retries = 0;
++                lateral_step(binding,body,NULL,FALSE,TRUE,control);
++            }
 +            binding->next_perch_search = game_time_get() + TICKS_PER_SECOND / 2;
 +            surface_trace("retry", actor_index, binding->form, (int)body->biped.support_surface_index);
 +            return;
 +        }
++        binding->retries = 0;
 +        if (binding->navigation_path.reached || game_time_get() % TICKS_PER_SECOND == 0)
 +            surface_trace(binding->navigation_path.reached ? "perch" : "move", actor_index,
 +                (int)body->biped.support_surface_index, (int)(100 * body->biped.ground_plane.n.k));
@@ -933,6 +1072,7 @@ new file mode 100644
 +        --binding->delay_ticks;
 +    automatic_damage_tick(binding, actor);
 +    automatic_form_decision(binding, actor);
++    reconsider_position(binding, actor, tick);
 +    automatic_ranged_cover(binding, actor);
 +    pending_form_tick(binding);
 +}
@@ -1007,6 +1147,10 @@ new file mode 100644
 +    actor = actor_get(actor_index);
 +    binding->unit_index = actor->meta.unit_index;
 +    binding->form = binding->target_form;
++    binding->lost_sight = binding->pursuing = binding->retries = 0;
++    binding->step_until = binding->next_perch_search = 0;
++    binding->navigation_path.failed = FALSE;
++    binding->rethink_after = game_time_get() + 60;
 +    binding->target_form = PF_NONE;
 +    binding->delay_ticks = binding->config.morph_delay_ticks[binding->form];
 +    if (!unit_start_user_animation(binding->unit_index, binding->config.animation_graphs[binding->form],
