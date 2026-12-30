@@ -3018,15 +3018,19 @@ diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
 diff --git a/source/items/weapons.c b/source/items/weapons.c
 --- a/source/items/weapons.c
 +++ b/source/items/weapons.c
-@@ -200,6 +200,7 @@
+@@ -200,6 +200,11 @@
  
  /* ---------- headers */
  
 +#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
  #include "cseries.h"
  #include "weapons.h"
++#include "camera/observer.h"
++#include "physics/collisions.h"
++#include "scenario/scenario_definitions.h"
++#include <string.h>
  
-@@ -731,7 +732,9 @@
+@@ -731,7 +736,9 @@
  		struct weapon_trigger *trigger = weapon_trigger_get(weapon, trigger_index);
  		struct weapon_trigger_definition *trigger_definition = TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, trigger_index, struct weapon_trigger_definition);
  
@@ -3037,10 +3041,85 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
  		match_assert_valid_real_normal3d("c:\\halo\\SOURCE\\items\\weapons.c", 1301, result_aim_vector);
  
  		result = TRUE;
-@@ -2561,6 +2564,24 @@
+@@ -2392,6 +2399,67 @@
+ 	return;
+ }
+ 
++/* Local c40: trace the reticle, then solve the low arc from the real muzzle.
++   Never redirect an AI shot or move a projectile through nearby cover. */
++static boolean ice_mortar_arc(
++	long vehicle_index, struct unit_datum *vehicle, long projectile_index,
++	real_point3d const *muzzle, real_vector3d *forward)
++{
++	struct scenario *scenario;
++	struct unit_definition *definition;
++	struct unit_datum *driver;
++	struct unit_seat *seat;
++	struct observer_result const *view;
++	struct collision_result hit;
++	struct projectile_definition const *shell;
++	real_vector3d ray, offset, aim;
++	short index, local;
++	boolean linear;
++
++	if (!vehicle || vehicle->object.type != _object_type_vehicle ||
++		vehicle->unit.driver_object_index == NONE || projectile_index == NONE ||
++		game_connection() != _game_connection_local)
++		return FALSE;
++	driver = unit_try_and_get(vehicle->unit.driver_object_index);
++	if (!driver || driver->unit.player_index == NONE ||
++		driver->object.parent_object_index != vehicle_index)
++		return FALSE;
++	scenario = global_scenario_get();
++	if (!scenario || scenario->ai_actor_palette.count != 50 ||
++		scenario->ai_encounters.count != 79 || scenario->structure_bsp_references.count != 13)
++		return FALSE;
++	index = driver->unit.parent_seat_index;
++	definition = unit_definition_get(vehicle->definition_index);
++	if (index < 0 || index >= definition->unit.seats.count)
++		return FALSE;
++	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, index, struct unit_seat);
++	if (strcmp(seat->label, "wraith-driver"))
++		return FALSE;
++	for (local = 0; local < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; ++local)
++		if (local_player_get_player_index(local) == driver->unit.player_index)
++			break;
++	if (local == MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
++		return FALSE;
++	view = observer_get_camera(local);
++	if (!view || !valid_realcmp(magnitude_squared3d(&view->forward), 1.0f))
++		return FALSE;
++	scale_vector3d(&view->forward, 200.0f, &ray);
++	if (!collision_test_vector(_collision_test_for_projectiles_flags, &view->position,
++			&ray, vehicle_index, &hit))
++		return FALSE;
++	vector_from_points3d(muzzle, &hit.point, &offset);
++	if (!(dot_product3d(&offset, &view->forward) > 0.1f))
++		return FALSE;
++	shell = projectile_definition_get(projectile_index);
++	if (!shell || !(shell->projectile.air_gravity_scale > 0.0f) ||
++		!projectile_aim(shell, muzzle, &hit.point, NULL, NULL, NULL, NULL, FALSE,
++			&aim, NULL, NULL, NULL, &linear) || linear ||
++		!valid_realcmp(magnitude_squared3d(&aim), 1.0f))
++		return FALSE;
++	*forward = aim;
++	return TRUE;
++}
++
+ /* port: the player's pre-spread ray, following trigger_create_projectiles'
+ origin, offset, autoaim and weapon-origin rules, without creating a shot. */
+ boolean weapon_get_projectile_ray(long weapon_index, short trigger_index, real_point3d *origin, real_vector3d *forward)
+@@ -2561,6 +2629,31 @@
  			origin= markers[marker_index].matrix.position;
  		}
  
++		if (trigger_index == 0 && ice_mortar_arc(owner_object_index, unit,
++			trigger_definition->projectile.index, &origin, &forward))
++		{
++			target_object_index = NONE;
++			velocity = 0.0f;
++		}
++
 +		if (!mcc_ray && trigger_index == 0 && unit && unit->unit.player_index == NONE &&
 +			unit->unit.gunner_object_index == NONE && unit->unit.actor_index != NONE)
 +		{
