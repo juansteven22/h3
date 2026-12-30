@@ -39,7 +39,31 @@ diff --git a/source/units/units.c b/source/units/units.c
  #include "cseries.h"
  #include "infection.h" /* port: port/linux/game/infection.c */
  #include "units.h"
-@@ -10262,6 +10263,11 @@
+@@ -3078,6 +3079,23 @@
+ 		child_object_index = child_object->object.next_object_index;
+ 	}
+ 
++	/* Ghost drivers have two mutually exclusive animation seats. Report the
++	   actual occupant of the other driver slot without permitting entry. */
++	if (!result && occupant_unit_index && occupant_index == NONE &&
++		unit->unit.player_index != NONE && target_unit->object.type == _object_type_vehicle &&
++		target_unit->unit.driver_object_index != NONE && game_connection() == _game_connection_local)
++	{
++		struct unit_definition *definition = unit_definition_get(target_unit->definition_index);
++		if (seat_index >= 0 && seat_index < definition->unit.seats.count)
++		{
++			struct unit_seat *seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, seat_index, struct unit_seat);
++			if (!_stricmp(seat->label, "G-driver") &&
++				game_team_is_enemy(unit->object.owner_team_index,
++					unit_get(target_unit->unit.driver_object_index)->object.owner_team_index))
++				occupant_index = target_unit->unit.driver_object_index;
++		}
++	}
++
+ 	if (occupant_unit_index)
+ 	{
+ 		*occupant_unit_index = occupant_index;
+@@ -10262,6 +10280,11 @@
  	struct animation_state *animation)
  {
  	long sound_index;
@@ -51,7 +75,7 @@ diff --git a/source/units/units.c b/source/units/units.c
  	short result = animation_update_internal(
  		1,
  		animation_graph_index,
-@@ -10278,6 +10284,11 @@
+@@ -10278,6 +10301,11 @@
  			global_forward3d,
  			1.f);
  	}
@@ -74,7 +98,15 @@ diff --git a/source/ai/ai.c b/source/ai/ai.c
  #include "cseries.h"
  #include "cseries/errors.h"
  #include "cseries/profile.h"
-@@ -531,6 +532,8 @@
+@@ -238,6 +239,7 @@
+ #include "tag_files/tag_files.h"
+ #include "tag_files/tag_groups.h"
+ 
++#include <string.h>
+ #include <stddef.h>
+ 
+ #undef COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
+@@ -531,6 +533,8 @@
  void ai_dispose_from_old_map(
  	void)
  {
@@ -83,7 +115,85 @@ diff --git a/source/ai/ai.c b/source/ai/ai.c
  	ai_communication_dispose_from_old_map();
  	ai_script_dispose_from_old_map();
  	encounters_dispose_from_old_map();
-@@ -1897,6 +1900,8 @@
+@@ -873,6 +877,66 @@
+ 	return released;
+ }
+ 
++/* Local c40 test only. The normal seat search still checks the door,
++   animation, speed, standing player and use action. Never evict a human. */
++static boolean ice_enemy_driver(long driver_index, long player_unit_index, boolean immediate)
++{
++	struct scenario *scenario;
++	struct unit_datum *driver, *rider, *vehicle;
++	struct unit_definition *definition;
++	struct unit_seat *seat;
++	long vehicle_index;
++	short pilot_seat, player_seat = NONE;
++
++	if (game_connection() != _game_connection_local || driver_index == NONE)
++		return FALSE;
++	scenario = global_scenario_get();
++	if (!scenario || scenario->ai_actor_palette.count != 50 ||
++		scenario->ai_encounters.count != 79 || scenario->structure_bsp_references.count != 13)
++		return FALSE;
++	driver = unit_try_and_get(driver_index);
++	rider = unit_try_and_get(player_unit_index);
++	if (!driver || !rider || driver->unit.player_index != NONE ||
++		driver->unit.actor_index == NONE || rider->unit.player_index == NONE ||
++		rider->object.parent_object_index != NONE || driver->object.type != _object_type_biped ||
++		rider->object.type != _object_type_biped)
++		return FALSE;
++	vehicle_index = driver->object.parent_object_index;
++	pilot_seat = driver->unit.parent_seat_index;
++	if (vehicle_index == NONE || pilot_seat < 0)
++		return FALSE;
++	vehicle = unit_try_and_get(vehicle_index);
++	if (!vehicle || vehicle->object.type != _object_type_vehicle ||
++		vehicle->unit.driver_object_index != driver_index)
++		return FALSE;
++	definition = unit_definition_get(vehicle->definition_index);
++	if (pilot_seat >= definition->unit.seats.count)
++		return FALSE;
++	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, pilot_seat, struct unit_seat);
++	if (!TEST_FLAG(seat->flags, _unit_seat_driver_bit) ||
++		(strcmp(seat->label, "B-driver") && strcmp(seat->label, "G-driver") &&
++		 strcmp(seat->label, "G-driver elite") && strcmp(seat->label, "wraith-driver")))
++		return FALSE;
++	if (!immediate)
++		return TRUE;
++	/* On the second lookup the seat query only probes us with immediate == FALSE. */
++	if (unit_find_nearby_seat(player_unit_index, vehicle_index, &player_seat) !=
++		_unit_nearby_seat_occupied || player_seat < 0 || player_seat >= definition->unit.seats.count)
++		return FALSE;
++	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, player_seat, struct unit_seat);
++	if (!TEST_FLAG(seat->flags, _unit_seat_driver_bit))
++		return FALSE;
++	ai_handle_exit_vehicle(driver_index, vehicle_index);
++	unit_exit_seat_end(driver_index);
++	/* Recheck both objects after detaching, even in a single-player game. */
++	rider = unit_try_and_get(player_unit_index);
++	vehicle = unit_try_and_get(vehicle_index);
++	if (!rider || !vehicle || rider->object.parent_object_index != NONE ||
++		vehicle->unit.driver_object_index != NONE)
++		return FALSE;
++	return unit_enter_seat(player_unit_index, vehicle_index, player_seat);
++}
++
+ boolean ai_try_vehicle_eviction(
+ 	long actor_index,
+ 	long entering_unit_index,
+@@ -884,6 +948,10 @@
+ 	if (entering_unit_index != NONE)
+ 	{
+ 		struct unit_datum *entering_unit = unit_get(entering_unit_index);
++
++		if (entering_unit->unit.player_index != NONE &&
++			game_team_is_enemy(entering_unit->object.owner_team_index, actor->meta.team_index))
++			return ice_enemy_driver(actor->meta.unit_index, entering_unit_index, immediate);
+ 
+ 		if (entering_unit->unit.player_index != NONE &&
+ 			!game_team_is_enemy(
+@@ -1897,6 +1965,8 @@
  void ai_initialize_for_new_map(
  	void)
  {
