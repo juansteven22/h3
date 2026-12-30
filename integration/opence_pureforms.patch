@@ -117,7 +117,7 @@ diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
-@@ -0,0 +1,1067 @@
+@@ -0,0 +1,1180 @@
 +/*
 +FLOOD_PUREFORM.C
 +
@@ -169,6 +169,10 @@ new file mode 100644
 +struct flood_binding {
 +    long next_perch_search;
 +    long step_until, dodge_after, rethink_after;
++    long check_since, escape_until;
++    int escape_pass;
++    real_point3d check_point;
++    real_vector3d escape_normal;
 +    int side, retries, lost_sight, pursuing;
 +    real_vector3d step;
 +    int enabled;
@@ -382,6 +386,7 @@ new file mode 100644
 +    body = live_body(binding->actor_index, binding->unit_index);
 +    if (!body || unit_is_playing_custom_animation(binding->unit_index))
 +        return FALSE;
++    if (binding->form == PF_TANK && body->object.scale >= 1.99f) return FALSE;
 +    memset(&gate, 0, sizeof(gate));
 +    gate.delay_ticks = binding->delay_ticks;
 +    gate.unit_present = TRUE;
@@ -703,6 +708,100 @@ new file mode 100644
 +
 +/* CE adaptation. All time/distance thresholds here are tuning, not H3 constants.
 +   Escape input lasts only a few ticks and never writes a position or velocity. */
++/* Choose a short, supported escape in the current contact plane. A stall
++   is measured in world space so a successful but motionless steering query
++   cannot keep a stalker pushing into the same corner. */
++static int recover_corner(struct flood_binding *b, struct biped_datum *body,
++    struct unit_control_data *control, long now)
++{
++    static const real offsets[7][2] = {
++        {-.8f,.6f}, {-.8f,-.6f}, {-1.f,0.f}, {0.f,1.f}, {0.f,-1.f},
++        {.6f,.8f}, {.6f,-.8f}
++    };
++    struct collision_result hit;
++    real_point3d center, end, raised;
++    real_vector3d n, f, left, delta, probe, up;
++    struct biped_definition *def;
++    real radius, height, distance, i, j;
++    int k, index, jumping;
++    if (b->form != PF_STALKER || body_motor(body) == PF_AIRBORNE ||
++        body->biped.support_surface_index == NONE || unit_is_playing_custom_animation(b->unit_index))
++        return FALSE;
++    n = body->biped.ground_plane.n;
++    if (!(normalize3d(&n) > _real_epsilon)) return FALSE;
++    if (now < b->escape_until && dot_product3d(&n,&b->escape_normal) > .9f)
++    {
++        control->throttle = b->step;
++        control->control_flags &= ~FLAG(_unit_control_jump_bit);
++        return TRUE;
++    }
++    if (!b->check_since || now - b->check_since > 60 ||
++        distance3d(&b->check_point,&body->object.position) > .28f)
++    {
++        b->check_since = now;
++        b->check_point = body->object.position;
++        b->escape_pass = 0;
++        return FALSE;
++    }
++    if (now - b->check_since < 21) return FALSE;
++    b->check_since = now;
++    def = biped_definition_get(body->definition_index);
++    f = TEST_FLAG(def->unit.flags,_unit_simple_creature_bit) ?
++        body->object.forward : body->unit.aiming_vector;
++    cross_product3d(&n,&f,&left);
++    if (!(normalize3d(&left) > _real_epsilon))
++    {
++        cross_product3d(&n,global_up3d,&left);
++        if (!(normalize3d(&left) > _real_epsilon)) return FALSE;
++    }
++    cross_product3d(&left,&n,&f);
++    biped_get_physics_pill(b->unit_index,&center,&height,&radius);
++    if (!(radius > .01f && radius < 2.f)) return FALSE;
++    for (k=0;k<14;k++)
++    {
++        index = (b->escape_pass+k)%7;
++        distance = k<7 ? .82f : .38f;
++        i = offsets[index][0]; j = offsets[index][1];
++        delta.i = distance*(i*f.i+j*left.i);
++        delta.j = distance*(i*f.j+j*left.j);
++        delta.k = distance*(i*f.k+j*left.k);
++        end.x = center.x+delta.i; end.y = center.y+delta.j; end.z = center.z+delta.k;
++        probe.i = -n.i*(radius+.18f); probe.j = -n.j*(radius+.18f); probe.k = -n.k*(radius+.18f);
++        if (!collision_test_vector(FLAG(_collision_test_structure_bit),&end,&probe,b->unit_index,&hit) ||
++            hit.type != _collision_result_structure || dot_product3d(&hit.plane.n,&n) < .75f) continue;
++        jumping = collision_test_pill(_collision_test_for_bipeds_living_flags,&center,&delta,
++            radius-.004f,b->unit_index,&hit);
++        if (jumping)
++        {
++            /* Only hop a low obstruction when the takeoff, high traverse and
++               descent are clear. Never jump at the player or off a ceiling. */
++            if (n.k < .96f || k >= 7 || i > 0.f || def->biped.jump_velocity <= 0.f ||
++                now < b->dodge_after || hit.type != _collision_result_structure) continue;
++            up.i = up.j = 0.f; up.k = .42f;
++            raised = center; raised.z += up.k;
++            if (collision_test_pill(_collision_test_for_bipeds_living_flags,&center,&up,radius-.004f,b->unit_index,&hit) ||
++                collision_test_pill(_collision_test_for_bipeds_living_flags,&raised,&delta,radius-.004f,b->unit_index,&hit) ||
++                collision_test_pill(_collision_test_for_bipeds_living_flags,&end,&up,radius-.004f,b->unit_index,&hit)) continue;
++        }
++        b->step.i=i; b->step.j=j; b->step.k=0.f;
++        b->escape_normal=n;
++        b->escape_until=now+(k<7 ? 10 : 5);
++        b->escape_pass=(index+1)%7;
++        b->next_perch_search=b->escape_until;
++        control->throttle=b->step;
++        control->control_flags &= ~FLAG(_unit_control_jump_bit);
++        if (jumping)
++        {
++            control->control_flags |= FLAG(_unit_control_jump_bit);
++            b->dodge_after=now+32;
++        }
++        surface_trace(jumping ? "hop" : "escape", b->actor_index, b->form, index);
++        return TRUE;
++    }
++    b->escape_pass=(b->escape_pass+1)%7;
++    return FALSE;
++}
++
 +static int lateral_step(struct flood_binding *b, struct biped_datum *body,
 +    const real_point3d *danger, int jump, int replace, struct unit_control_data *control)
 +{
@@ -784,6 +883,7 @@ new file mode 100644
 +        if (!valid_target(b,p,FALSE) || !p->enemy || !p->shooting || p->visible_ticks <= 0)
 +            return FALSE;
 +        enemy = unit_try_and_get(p->unit_index);
++        if (!enemy) return FALSE;
 +        vector_from_points3d(&p->body_position, &a->input.position.body_position, &ray);
 +        if (!(normalize3d(&ray) > 1.f) || dot_product3d(&ray, &enemy->unit.aiming_vector) < 0.95f)
 +            return FALSE;
@@ -975,7 +1075,14 @@ new file mode 100644
 +    actor = actor_try_and_get(actor_index);
 +    if (!body || !actor || form_get(binding, actor->meta.variant_definition_index) != binding->form)
 +        return;
-+    if (avoid_threat(binding,actor,body,control)) return;
++    if (avoid_threat(binding,actor,body,control))
++    {
++        binding->escape_until = 0;
++        binding->check_since = 0;
++        return;
++    }
++    if (binding->form == PF_STALKER && actor->target.target_prop_index != NONE &&
++        recover_corner(binding, body, control, game_time_get())) return;
 +    if (target == PF_NONE)
 +    {
 +        struct prop_datum *prop;
@@ -1107,6 +1214,11 @@ new file mode 100644
 +        binding->enabled = FALSE;
 +        return;
 +    }
++    if (binding->form == PF_TANK && body->object.scale >= 1.99f)
++    {
++        pf_clear_pending_form(&binding->intent);
++        return;
++    }
 +    automatic_tick(binding, actor, now);
 +    if (binding->phase == FLOOD_READY)
 +        return;
@@ -1148,6 +1260,7 @@ new file mode 100644
 +    binding->unit_index = actor->meta.unit_index;
 +    binding->form = binding->target_form;
 +    binding->lost_sight = binding->pursuing = binding->retries = 0;
++    binding->check_since = binding->escape_until = binding->escape_pass = 0;
 +    binding->step_until = binding->next_perch_search = 0;
 +    binding->navigation_path.failed = FALSE;
 +    binding->rethink_after = game_time_get() + 60;
