@@ -1,230 +1,60 @@
-diff --git a/source/ai/actors.c b/source/ai/actors.c
---- a/source/ai/actors.c
-+++ b/source/ai/actors.c
-@@ -280,6 +280,7 @@
- 
- /* ---------- headers */
- 
-+#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
- #include "cseries.h"
- #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
- #include "actors.h"
-@@ -4153,6 +4154,9 @@
- 	control_data.grenade_index = NONE;
- 	control_data.zoom_level = NONE;
- 
-+	/* port: steer registered surface routes before the unit receives this control. */
-+	flood_pureform_control(actor_index, &control_data);
+diff --git a/docs/flood_pureforms/README.md b/docs/flood_pureforms/README.md
+new file mode 100644
+index 0000000..b232a71
+--- /dev/null
++++ b/docs/flood_pureforms/README.md
+@@ -0,0 +1,9 @@
++# Experimental pureform adapter
 +
- 	if (!actor->state.flying)
- 	{
- 		match_vassert(
-@@ -4294,6 +4298,8 @@
- 		else if (actor->state.mode > _actor_mode_braindead)
- 		{
- 			actor_update(iterator.index);
-+			/* port: commit a registered morph after the actor update releases its unit. */
-+			flood_pureform_actor_tick(iterator.index);
- 		}
- 	}
- 
-diff --git a/source/units/units.c b/source/units/units.c
---- a/source/units/units.c
-+++ b/source/units/units.c
-@@ -643,6 +643,7 @@
- 
- /* ---------- headers */
- 
-+#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
- #include "cseries.h"
- #include "infection.h" /* port: port/linux/game/infection.c */
- #include "units.h"
-@@ -3078,6 +3079,23 @@
- 		child_object_index = child_object->object.next_object_index;
- 	}
- 
-+	/* Ghost drivers have two mutually exclusive animation seats. Report the
-+	   actual occupant of the other driver slot without permitting entry. */
-+	if (!result && occupant_unit_index && occupant_index == NONE &&
-+		unit->unit.player_index != NONE && target_unit->object.type == _object_type_vehicle &&
-+		target_unit->unit.driver_object_index != NONE && game_connection() == _game_connection_local)
-+	{
-+		struct unit_definition *definition = unit_definition_get(target_unit->definition_index);
-+		if (seat_index >= 0 && seat_index < definition->unit.seats.count)
-+		{
-+			struct unit_seat *seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, seat_index, struct unit_seat);
-+			if (!_stricmp(seat->label, "G-driver") &&
-+				game_team_is_enemy(unit->object.owner_team_index,
-+					unit_get(target_unit->unit.driver_object_index)->object.owner_team_index))
-+				occupant_index = target_unit->unit.driver_object_index;
-+		}
-+	}
++The module is inactive until an actor is explicitly registered with loaded variants and compatible clips. It does not replace the game AI automatically. Registration is local-game only. An optional tank distance-damage rule requires explicit profile parameters and a player/enemy target policy; the reference field and perception mapping have not been independently verified against retail Halo 3. Optional ranged proximity and stalker damage rules use explicit thresholds. Stalker damage uses CE recent_body_damage, whose units are not verified against H3. Pending navigation decisions use an explicitly enabled surface-navigation provider or a fresh path_query callback. The callback must not mutate the engine and its motor field is overridden by actual body physics. flood_pureform_pending exposes the current intent. The surface provider searches up to 48 ordinary BSP faces, checks static sphere clearance, and steers through the unit-control hook without changing position or support. It does not replace pursuit tactics, handle jumps or plan around moving obstacles. Bindings are discarded before checkpoint loads and map changes.
 +
- 	if (occupant_unit_index)
- 	{
- 		*occupant_unit_index = occupant_index;
-@@ -10262,6 +10280,11 @@
- 	struct animation_state *animation)
- {
- 	long sound_index;
-+	/* port: keep the completed clip identity even if its updater clears the state. */
-+	struct unit_datum *flood_unit = unit_get(unit_index);
-+	long flood_graph = animation_graph_index;
-+	short flood_animation = animation->index;
-+	boolean flood_base_animation = animation == &flood_unit->object.animation.state;
- 	short result = animation_update_internal(
- 		1,
- 		animation_graph_index,
-@@ -10278,6 +10301,11 @@
- 			global_forward3d,
- 			1.f);
- 	}
++An optional flood_pureforms_test.bin file in the working data directory enables an authored test profile. Its 48-byte descriptor contains an exact palette count, three explicit palette slots, model checksums and node counts. Missing or incompatible descriptors leave automatic registration disabled. No tag names are searched. The loader uses explicit test tuning and re-registers matching actors after checkpoint reset. Android file placement and gameplay still require device verification.
 +
-+	/* port: queue only; deleting a body inside its animation update would invalidate its caller. */
-+	if (result == 2 && flood_base_animation &&
-+		flood_unit->unit.animation.state == _unit_state_user_animation)
-+		flood_pureform_animation_finished(unit_index, flood_graph, flood_animation);
- 
- 	return result;
- }
-diff --git a/source/ai/ai.c b/source/ai/ai.c
---- a/source/ai/ai.c
-+++ b/source/ai/ai.c
-@@ -200,6 +200,7 @@
- #define REAL_MATH_EXTERNAL_POINT_FROM_LINE3D
- #define REAL_MATH_EXTERNAL_NORMALIZE3D
- #define COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
-+#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
- #include "cseries.h"
- #include "cseries/errors.h"
- #include "cseries/profile.h"
-@@ -238,6 +239,7 @@
- #include "tag_files/tag_files.h"
- #include "tag_files/tag_groups.h"
- 
-+#include <string.h>
- #include <stddef.h>
- 
- #undef COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
-@@ -531,6 +533,8 @@
- void ai_dispose_from_old_map(
- 	void)
- {
-+	/* port: sidecar references belong to this map only. */
-+	flood_pureform_reset();
- 	ai_communication_dispose_from_old_map();
- 	ai_script_dispose_from_old_map();
- 	encounters_dispose_from_old_map();
-@@ -873,6 +877,66 @@
- 	return released;
- }
- 
-+/* Local c40 test only. The normal seat search still checks the door,
-+   animation, speed, standing player and use action. Never evict a human. */
-+static boolean ice_enemy_driver(long driver_index, long player_unit_index, boolean immediate)
-+{
-+	struct scenario *scenario;
-+	struct unit_datum *driver, *rider, *vehicle;
-+	struct unit_definition *definition;
-+	struct unit_seat *seat;
-+	long vehicle_index;
-+	short pilot_seat, player_seat = NONE;
++This patch has isolated native tests and 32-bit header checks; a complete game build and Android gameplay have not been validated. Actor attachment and animation completion must be checked in real scenarios. Static-BSP clearance does not validate all dynamic-object collisions.
 +
-+	if (game_connection() != _game_connection_local || driver_index == NONE)
-+		return FALSE;
-+	scenario = global_scenario_get();
-+	if (!scenario || scenario->ai_actor_palette.count != 50 ||
-+		scenario->ai_encounters.count != 79 || scenario->structure_bsp_references.count != 13)
-+		return FALSE;
-+	driver = unit_try_and_get(driver_index);
-+	rider = unit_try_and_get(player_unit_index);
-+	if (!driver || !rider || driver->unit.player_index != NONE ||
-+		driver->unit.actor_index == NONE || rider->unit.player_index == NONE ||
-+		rider->object.parent_object_index != NONE || driver->object.type != _object_type_biped ||
-+		rider->object.type != _object_type_biped)
-+		return FALSE;
-+	vehicle_index = driver->object.parent_object_index;
-+	pilot_seat = driver->unit.parent_seat_index;
-+	if (vehicle_index == NONE || pilot_seat < 0)
-+		return FALSE;
-+	vehicle = unit_try_and_get(vehicle_index);
-+	if (!vehicle || vehicle->object.type != _object_type_vehicle ||
-+		vehicle->unit.driver_object_index != driver_index)
-+		return FALSE;
-+	definition = unit_definition_get(vehicle->definition_index);
-+	if (pilot_seat >= definition->unit.seats.count)
-+		return FALSE;
-+	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, pilot_seat, struct unit_seat);
-+	if (!TEST_FLAG(seat->flags, _unit_seat_driver_bit) ||
-+		(strcmp(seat->label, "B-driver") && strcmp(seat->label, "G-driver") &&
-+		 strcmp(seat->label, "G-driver elite") && strcmp(seat->label, "wraith-driver")))
-+		return FALSE;
-+	if (!immediate)
-+		return TRUE;
-+	/* On the second lookup the seat query only probes us with immediate == FALSE. */
-+	if (unit_find_nearby_seat(player_unit_index, vehicle_index, &player_seat) !=
-+		_unit_nearby_seat_occupied || player_seat < 0 || player_seat >= definition->unit.seats.count)
-+		return FALSE;
-+	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, player_seat, struct unit_seat);
-+	if (!TEST_FLAG(seat->flags, _unit_seat_driver_bit))
-+		return FALSE;
-+	ai_handle_exit_vehicle(driver_index, vehicle_index);
-+	unit_exit_seat_end(driver_index);
-+	/* Recheck both objects after detaching, even in a single-player game. */
-+	rider = unit_try_and_get(player_unit_index);
-+	vehicle = unit_try_and_get(vehicle_index);
-+	if (!rider || !vehicle || rider->object.parent_object_index != NONE ||
-+		vehicle->unit.driver_object_index != NONE)
-+		return FALSE;
-+	return unit_enter_seat(player_unit_index, vehicle_index, player_seat);
-+}
++Reference revisions and notices are retained in THIRD_PARTY_NOTICES.txt.
+diff --git a/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt b/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt
+new file mode 100644
+index 0000000..1e85054
+--- /dev/null
++++ b/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt
+@@ -0,0 +1,33 @@
++Halo 3 reference and derived rules: summers-aaron/halo-3, revision fd0106503afb9ebc39af7321254bc7f27a9335b3
 +
- boolean ai_try_vehicle_eviction(
- 	long actor_index,
- 	long entering_unit_index,
-@@ -884,6 +948,10 @@
- 	if (entering_unit_index != NONE)
- 	{
- 		struct unit_datum *entering_unit = unit_get(entering_unit_index);
++MIT License (Amended)
 +
-+		if (entering_unit->unit.player_index != NONE &&
-+			game_team_is_enemy(entering_unit->object.owner_team_index, actor->meta.team_index))
-+			return ice_enemy_driver(actor->meta.unit_index, entering_unit_index, immediate);
- 
- 		if (entering_unit->unit.player_index != NONE &&
- 			!game_team_is_enemy(
-@@ -1897,6 +1965,8 @@
- void ai_initialize_for_new_map(
- 	void)
- {
-+	/* port: sidecar references belong to this map only. */
-+	flood_pureform_reset();
- 	csmemset(ai_globals, 0, sizeof(struct ai_globals));
- 
- 	ai_globals->ai_active = TRUE;
-diff --git "a/source/saved games/game_state.c" "b/source/saved games/game_state.c"
---- "a/source/saved games/game_state.c"
-+++ "b/source/saved games/game_state.c"
-@@ -94,6 +94,7 @@
- 
- /* ---------- headers */
- 
-+#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
- #include "cseries.h"
- #include "dualsense_game.h" /* port: port/linux/game/dualsense_game.c */
- #include "cseries_windows.h"
-@@ -266,6 +267,9 @@
- 	game_state_before_load_proc *proc = before_load_procs;
- 	long i;
- 
-+	/* port: discard pending bodies and animation events before restoring actor handles. */
-+	flood_pureform_reset();
++Copyright (c) 2026 Aaron Summers
 +
- 	for (i =NUMBEROF(before_load_procs); i>0; i--, proc++)
- 	{
- 		(*proc)();
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++No permission is granted to any person who enjoys products made by 343
++Industries or Halo Studios. Examples of enjoyment include, but are not limited
++to: completing the Halo 4 campaign without embarrassment, purchasing the color
++blue as a separate digital item, producing or consuming a forty-minute lore
++breakdown of promotional imagery, or getting visibly excited over a footnote
++in a licensed novel.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++OpenCE climb reference: OpenCommunityEdition/OpenCE, revision a693b2156f1e5f4b3dac15b477570649faf0a69f
++The OpenCE source block in the generated test harness retains its upstream licence; see the OpenCE repository root LICENSE. It is not included in the portable C library.
 diff --git a/port/linux/game/flood_pureform.c b/port/linux/game/flood_pureform.c
 new file mode 100644
+index 0000000..0f49b20
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.c
 @@ -0,0 +1,1180 @@
@@ -1410,6 +1240,7 @@ new file mode 100644
 +}
 diff --git a/port/linux/game/flood_pureform.h b/port/linux/game/flood_pureform.h
 new file mode 100644
+index 0000000..980f25a
 --- /dev/null
 +++ b/port/linux/game/flood_pureform.h
 @@ -0,0 +1,66 @@
@@ -1479,8 +1310,356 @@ new file mode 100644
 +void flood_pureform_reset(void);
 +
 +#endif
+diff --git a/port/linux/game/flood_pureform_core.c b/port/linux/game/flood_pureform_core.c
+new file mode 100644
+index 0000000..6efce1e
+--- /dev/null
++++ b/port/linux/game/flood_pureform_core.c
+@@ -0,0 +1,341 @@
++/*
++PUREFORM.C
++
++Native pureform rules reconstructed from the pinned Halo 3 reference.
++See docs/flood_pureforms/README.md and its THIRD_PARTY_NOTICES.txt for provenance.
++*/
++#include "pureform.h"
++
++static int valid_form(int form)
++{
++    return form >= PF_RANGED && form <= PF_STALKER;
++}
++
++int pf_allowed_to_morph(const struct pf_gate *gate, int force, int form)
++{
++    (void)force; /* (the reference does not use force to bypass this gate) */
++    if (!gate || !valid_form(form))
++        return 0;
++    if (gate->globally_disallowed || gate->delay_ticks > 0 || !gate->unit_present ||
++        gate->action_morph_executing || gate->pending_form != PF_NONE ||
++        (gate->inhibited_forms & (1u << form)))
++        return 0;
++    if (gate->motor_program == PF_CLIMB)
++        return (gate->current_form == PF_STALKER && form == PF_RANGED) ||
++            (gate->current_form == PF_RANGED && form == PF_STALKER);
++    return gate->motor_program == PF_GROUND;
++}
++
++int pf_set_pending_form(struct pf_morph_state *state, int form, int force, int priority, int immediate)
++{
++    if (!state || !valid_form(form) || priority < 0 || state->pending_priority > priority)
++        return 0;
++    state->pending_form = form;
++    state->pending_priority = priority;
++    state->force = force != 0;
++    state->immediate = immediate != 0;
++    if (immediate)
++        state->desired_form = form;
++    return 1;
++}
++
++void pf_clear_pending_form(struct pf_morph_state *state)
++{
++    state->pending_form = PF_NONE;
++    state->pending_priority = -1;
++    state->force = 0;
++    state->immediate = 0;
++}
++
++int pf_morph_perform(int current_form, const struct pf_morph_state *state,
++    const struct pf_path *path, struct pf_morph_request *request)
++{
++    int reached;
++    int intermediate;
++    int target;
++    if (!state || !path || !request)
++        return 0;
++    request->form = PF_NONE;
++    request->force = 0;
++    request->immediate = 0;
++    target = state->pending_form;
++    if (!valid_form(current_form) || !valid_form(target))
++        return 0;
++    reached = 0;
++    intermediate = PF_NONE;
++    if (current_form == PF_STALKER)
++    {
++        if (target != PF_RANGED && state->pending_priority < 1)
++            reached = target == PF_TANK ? path->tank_path_ready && path->motor_program != PF_CLIMB : 1;
++        else if (path->uncovering)
++            reached = path->reached;
++    }
++    else if (target == PF_STALKER)
++        reached = 1;
++    else if (path->uncovering)
++    {
++        reached = path->reached;
++        if (current_form == PF_TANK)
++        {
++            if (path->query_succeeded && (path->failed || path->distance > 5.0f))
++                intermediate = PF_STALKER;
++        }
++        else if (path->query_succeeded && !reached)
++        {
++            if (target == PF_TANK)
++            {
++                if (path->failed || path->distance > 7.0f)
++                    intermediate = PF_STALKER;
++                else
++                    reached = 1;
++            }
++            else if (target == PF_RANGED)
++            {
++                if (path->distance > 1.5f)
++                    intermediate = PF_STALKER;
++                else
++                    reached = 1;
++            }
++        }
++    }
++    if (intermediate != PF_NONE)
++        request->form = intermediate;
++    else if (reached)
++    {
++        request->form = target;
++        request->force = state->force;
++        request->immediate = 1;
++    }
++    return request->form != PF_NONE;
++}
++
++int pf_ranged_turtle_desire(int properties_present, float damage_threshold,
++    float ranged_radius, int turtle_timer, int turtle_stimulus, float body_damage,
++    int target_present, float target_distance)
++{
++    float threshold;
++    float radius;
++    int desire;
++    threshold = properties_present && damage_threshold > 0.0f ? damage_threshold : 0.2f;
++    radius = properties_present && ranged_radius > 0.0f ? ranged_radius : 1.0f;
++    desire = 0;
++    if (turtle_timer <= 0 && (turtle_stimulus || body_damage > threshold))
++        desire = 3;
++    if (desire > 0 && target_present && target_distance < radius + 0.5f)
++        desire = 0;
++    return desire;
++}
++
++/*
++ * CE-specific adaptation of H3's ranged turtle desire/control. H3 uses a
++ * stimulus system and randomized, tag-defined times; CE does not expose the
++ * same data here. This deterministic five-second hold and two-second cooldown
++ * are test values, not recovered retail parameters or equivalent team logic.
++ */
++int pf_ranged_cover_tick(struct pf_ranged_cover_state *state, int current_form,
++    float body_damage, int target_present, float target_distance, int animation_busy,
++    int ticks_per_second)
++{
++    if (!state)
++        return 0;
++    if (current_form != PF_RANGED || animation_busy || ticks_per_second <= 0 ||
++        ticks_per_second > 1000 || !(body_damage >= 0.0f) ||
++        (target_present && !(target_distance >= 0.0f)))
++    {
++        state->remaining_ticks = 0;
++        state->cooldown_ticks = 0;
++        return 0;
++    }
++    if (state->remaining_ticks > 0)
++    {
++        if (target_present && target_distance < 1.0f)
++        {
++            state->remaining_ticks = 0;
++            state->cooldown_ticks = ticks_per_second * 2;
++            return 0;
++        }
++        --state->remaining_ticks;
++        if (!state->remaining_ticks)
++            state->cooldown_ticks = ticks_per_second * 2;
++        return 1;
++    }
++    if (state->cooldown_ticks > 0)
++    {
++        --state->cooldown_ticks;
++        return 0;
++    }
++    if (pf_ranged_turtle_desire(1, 0.2f, 1.0f, 0, 0, body_damage,
++            target_present, target_distance) > 0)
++    {
++        state->remaining_ticks = ticks_per_second * 5 - 1;
++        return 1;
++    }
++    return 0;
++}
++
++static int seconds_to_ticks(float seconds, int ticks_per_second)
++{
++    return (int)((float)ticks_per_second * seconds + 0.5f);
++}
++
++void pf_tank_distance_damage_update(const struct pf_damage_properties *properties,
++    struct pf_damage_state *state, const struct pf_damage_input *input,
++    pf_submit_morph submit, void *world)
++{
++    float threshold;
++    if (!properties || !state || !input || !input->properties_present ||
++        !input->target_present || !input->target_flag)
++        return;
++    threshold = state->damage_ticks > 0 ? properties->sustain_threshold : properties->distance_threshold;
++    if (input->melee_layer_executing)
++        threshold *= 2.0f;
++    if (!(input->target_distance >= threshold))
++    {
++        state->damage_ticks = 0;
++        state->reset_ticks = 0;
++        return;
++    }
++    if (input->target_stimulus == 3)
++    {
++        state->damage_ticks = (short)(state->damage_ticks + 1);
++        state->reset_ticks = 0;
++    }
++    else if (state->damage_ticks > 0)
++    {
++        state->damage_ticks = (short)(state->damage_ticks + 1);
++        state->reset_ticks = (short)(state->reset_ticks + 1);
++        if (state->reset_ticks > seconds_to_ticks(properties->reset_seconds, input->ticks_per_second))
++        {
++            state->damage_ticks = 0;
++            state->reset_ticks = 0;
++        }
++    }
++    if (state->damage_ticks > seconds_to_ticks(properties->morph_seconds, input->ticks_per_second) &&
++        input->current_form != PF_RANGED && input->ranged_morph_allowed && !input->animation_busy && submit &&
++        submit(world, PF_RANGED, 1, 0))
++    {
++        state->damage_ticks = 0;
++        state->reset_ticks = 0;
++    }
++}
++
++int pf_stalker_damage_form(float damage, float threshold, int player_damage_present,
++    float player_distance, float morph_distance)
++{
++    if (!(damage > threshold) || !player_damage_present)
++        return PF_NONE;
++    return player_distance > morph_distance ? PF_RANGED : PF_TANK;
++}
++
++int pf_ranged_proximity_form(int properties_present, float threshold, int target_present,
++    float target_distance, int animation_busy, int tank_allowed, int stalker_allowed)
++{
++    if (!properties_present || !target_present || animation_busy)
++        return PF_NONE;
++    if (!(threshold > 0.0f))
++        threshold = 2.0f;
++    if (!(target_distance < threshold))
++        return PF_NONE;
++    if (tank_allowed)
++        return PF_TANK;
++    return stalker_allowed ? PF_STALKER : PF_NONE;
++}
++
++int pf_climb_next_motor(int physics_mode, float ground_normal_z, int climb_ticks, int ticks_per_second)
++{
++    if (physics_mode != 1)
++        return PF_MOTOR_NONE;
++    if (ground_normal_z > 0.71f)
++        return PF_GROUND;
++    if (climb_ticks > seconds_to_ticks(0.25f, ticks_per_second))
++        return PF_AIRBORNE;
++    return PF_MOTOR_NONE;
++}
++
++static void cross3d(const struct pf_vec3 *a, const struct pf_vec3 *b, struct pf_vec3 *result)
++{
++    float x;
++    float y;
++    x = a->y * b->z - a->z * b->y;
++    y = a->z * b->x - a->x * b->z;
++    result->z = a->x * b->y - a->y * b->x;
++    result->x = x;
++    result->y = y;
++}
++
++int pf_climb_direction(const struct pf_vec3 *normal, const struct pf_vec3 *aiming,
++    const struct pf_vec3 *movement, pf_normalize3d normalize, struct pf_vec3 *direction)
++{
++    struct pf_vec3 forward;
++    struct pf_vec3 left;
++    struct pf_vec3 fallback;
++    float length_squared;
++    if (!normal || !aiming || !movement || !normalize || !direction)
++        return 0;
++    length_squared = normal->x * normal->x + normal->y * normal->y + normal->z * normal->z;
++    if (!(length_squared > 0.999f && length_squared < 1.001f))
++        return 0;
++    forward = *aiming;
++    cross3d(normal, &forward, &left);
++    if (normalize(&left) == 0.0f)
++    {
++        fallback.x = 0.0f;
++        fallback.y = 0.0f;
++        fallback.z = 1.0f;
++        cross3d(normal, &fallback, &left);
++        if (normalize(&left) == 0.0f)
++        {
++            fallback.x = 1.0f;
++            fallback.z = 0.0f;
++            cross3d(normal, &fallback, &left);
++            normalize(&left);
++        }
++    }
++    cross3d(&left, normal, &forward);
++    normalize(&forward);
++    direction->x = forward.x * movement->x + left.x * movement->y;
++    direction->y = forward.y * movement->x + left.y * movement->y;
++    direction->z = forward.z * movement->x + left.z * movement->y + movement->z;
++    normalize(direction);
++    return 1;
++}
++
++int pf_replace_body(int actor, int target_form, int target_definition,
++    const struct pf_body_ops *ops, void *world)
++{
++    struct pf_body before;
++    struct pf_body after;
++    int new_unit;
++    if (!ops || !ops->read || !ops->spawn || !ops->prepare || !ops->attach || !ops->discard ||
++        !valid_form(target_form) || target_definition == -1 || actor == -1 ||
++        !ops->read(world, actor, &before) || !before.alive || before.actor != actor || before.unit == -1 ||
++        !valid_form(before.form) || before.form == target_form)
++        return PF_HANDOVER_INVALID;
++    new_unit = -1;
++    if (!ops->spawn(world, target_definition, &before, &new_unit))
++    {
++        if (new_unit != -1 && new_unit != before.unit)
++            ops->discard(world, new_unit);
++        return PF_HANDOVER_SPAWN_FAILED;
++    }
++    if (new_unit == -1 || new_unit == before.unit)
++        return PF_HANDOVER_SPAWN_FAILED;
++    if (!ops->prepare(world, new_unit, &before))
++    {
++        ops->discard(world, new_unit);
++        return PF_HANDOVER_PREPARE_FAILED;
++    }
++    if (!ops->read(world, actor, &after) || after.actor != actor || after.unit != before.unit ||
++        after.form != before.form || !after.alive)
++    {
++        ops->discard(world, new_unit);
++        return PF_HANDOVER_SOURCE_CHANGED;
++    }
++    if (!ops->attach(world, actor, before.unit, new_unit))
++    {
++        ops->discard(world, new_unit);
++        return PF_HANDOVER_ATTACH_FAILED;
++    }
++    ops->discard(world, before.unit);
++    return PF_HANDOVER_OK;
++}
 diff --git a/port/linux/game/flood_surface_navigation.c b/port/linux/game/flood_surface_navigation.c
 new file mode 100644
+index 0000000..b704e0e
 --- /dev/null
 +++ b/port/linux/game/flood_surface_navigation.c
 @@ -0,0 +1,775 @@
@@ -2261,6 +2440,7 @@ new file mode 100644
 +}
 diff --git a/port/linux/game/flood_surface_navigation.h b/port/linux/game/flood_surface_navigation.h
 new file mode 100644
+index 0000000..4383545
 --- /dev/null
 +++ b/port/linux/game/flood_surface_navigation.h
 @@ -0,0 +1,25 @@
@@ -2291,9 +2471,10 @@ new file mode 100644
 +#endif
 diff --git a/port/linux/game/flood_test_profile.c b/port/linux/game/flood_test_profile.c
 new file mode 100644
+index 0000000..84c0f99
 --- /dev/null
 +++ b/port/linux/game/flood_test_profile.c
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,160 @@
 +/* Explicit test opt-in, read from the game's working data directory.
 +   Palette slots and skeleton identities are authored offline; no tag-name matching. */
 +#include "cseries/cseries.h"
@@ -2341,7 +2522,17 @@ new file mode 100644
 +    int i;
 +    int j;
 +    profile_state = -1;
-+    file = fopen("flood_pureforms_test.bin", "rb");
++    scenario = global_scenario_get();
++    if (!scenario)
++        return;
++    /* The isolated lab uses its own descriptor. In campaign the two earlier
++       Flood levels share the 51-slot layout. Keep all slot, class, checksum
++       and skeleton checks for each map independently. */
++    file = NULL;
++    if (scenario->ai_actor_palette.count == 51)
++        file = fopen("flood_pureforms_legacy.bin", "rb");
++    if (!file)
++        file = fopen("flood_pureforms_test.bin", "rb");
 +    if (!file)
 +        return;
 +    size = fread(data, 1, sizeof(data), file);
@@ -2446,6 +2637,7 @@ new file mode 100644
 +}
 diff --git a/port/linux/game/flood_test_profile.h b/port/linux/game/flood_test_profile.h
 new file mode 100644
+index 0000000..f2cee56
 --- /dev/null
 +++ b/port/linux/game/flood_test_profile.h
 @@ -0,0 +1,8 @@
@@ -2457,354 +2649,9 @@ new file mode 100644
 +void flood_test_profile_reset(void);
 +
 +#endif
-diff --git a/port/linux/game/flood_pureform_core.c b/port/linux/game/flood_pureform_core.c
-new file mode 100644
---- /dev/null
-+++ b/port/linux/game/flood_pureform_core.c
-@@ -0,0 +1,341 @@
-+/*
-+PUREFORM.C
-+
-+Native pureform rules reconstructed from the pinned Halo 3 reference.
-+See docs/flood_pureforms/README.md and its THIRD_PARTY_NOTICES.txt for provenance.
-+*/
-+#include "pureform.h"
-+
-+static int valid_form(int form)
-+{
-+    return form >= PF_RANGED && form <= PF_STALKER;
-+}
-+
-+int pf_allowed_to_morph(const struct pf_gate *gate, int force, int form)
-+{
-+    (void)force; /* (the reference does not use force to bypass this gate) */
-+    if (!gate || !valid_form(form))
-+        return 0;
-+    if (gate->globally_disallowed || gate->delay_ticks > 0 || !gate->unit_present ||
-+        gate->action_morph_executing || gate->pending_form != PF_NONE ||
-+        (gate->inhibited_forms & (1u << form)))
-+        return 0;
-+    if (gate->motor_program == PF_CLIMB)
-+        return (gate->current_form == PF_STALKER && form == PF_RANGED) ||
-+            (gate->current_form == PF_RANGED && form == PF_STALKER);
-+    return gate->motor_program == PF_GROUND;
-+}
-+
-+int pf_set_pending_form(struct pf_morph_state *state, int form, int force, int priority, int immediate)
-+{
-+    if (!state || !valid_form(form) || priority < 0 || state->pending_priority > priority)
-+        return 0;
-+    state->pending_form = form;
-+    state->pending_priority = priority;
-+    state->force = force != 0;
-+    state->immediate = immediate != 0;
-+    if (immediate)
-+        state->desired_form = form;
-+    return 1;
-+}
-+
-+void pf_clear_pending_form(struct pf_morph_state *state)
-+{
-+    state->pending_form = PF_NONE;
-+    state->pending_priority = -1;
-+    state->force = 0;
-+    state->immediate = 0;
-+}
-+
-+int pf_morph_perform(int current_form, const struct pf_morph_state *state,
-+    const struct pf_path *path, struct pf_morph_request *request)
-+{
-+    int reached;
-+    int intermediate;
-+    int target;
-+    if (!state || !path || !request)
-+        return 0;
-+    request->form = PF_NONE;
-+    request->force = 0;
-+    request->immediate = 0;
-+    target = state->pending_form;
-+    if (!valid_form(current_form) || !valid_form(target))
-+        return 0;
-+    reached = 0;
-+    intermediate = PF_NONE;
-+    if (current_form == PF_STALKER)
-+    {
-+        if (target != PF_RANGED && state->pending_priority < 1)
-+            reached = target == PF_TANK ? path->tank_path_ready && path->motor_program != PF_CLIMB : 1;
-+        else if (path->uncovering)
-+            reached = path->reached;
-+    }
-+    else if (target == PF_STALKER)
-+        reached = 1;
-+    else if (path->uncovering)
-+    {
-+        reached = path->reached;
-+        if (current_form == PF_TANK)
-+        {
-+            if (path->query_succeeded && (path->failed || path->distance > 5.0f))
-+                intermediate = PF_STALKER;
-+        }
-+        else if (path->query_succeeded && !reached)
-+        {
-+            if (target == PF_TANK)
-+            {
-+                if (path->failed || path->distance > 7.0f)
-+                    intermediate = PF_STALKER;
-+                else
-+                    reached = 1;
-+            }
-+            else if (target == PF_RANGED)
-+            {
-+                if (path->distance > 1.5f)
-+                    intermediate = PF_STALKER;
-+                else
-+                    reached = 1;
-+            }
-+        }
-+    }
-+    if (intermediate != PF_NONE)
-+        request->form = intermediate;
-+    else if (reached)
-+    {
-+        request->form = target;
-+        request->force = state->force;
-+        request->immediate = 1;
-+    }
-+    return request->form != PF_NONE;
-+}
-+
-+int pf_ranged_turtle_desire(int properties_present, float damage_threshold,
-+    float ranged_radius, int turtle_timer, int turtle_stimulus, float body_damage,
-+    int target_present, float target_distance)
-+{
-+    float threshold;
-+    float radius;
-+    int desire;
-+    threshold = properties_present && damage_threshold > 0.0f ? damage_threshold : 0.2f;
-+    radius = properties_present && ranged_radius > 0.0f ? ranged_radius : 1.0f;
-+    desire = 0;
-+    if (turtle_timer <= 0 && (turtle_stimulus || body_damage > threshold))
-+        desire = 3;
-+    if (desire > 0 && target_present && target_distance < radius + 0.5f)
-+        desire = 0;
-+    return desire;
-+}
-+
-+/*
-+ * CE-specific adaptation of H3's ranged turtle desire/control. H3 uses a
-+ * stimulus system and randomized, tag-defined times; CE does not expose the
-+ * same data here. This deterministic five-second hold and two-second cooldown
-+ * are test values, not recovered retail parameters or equivalent team logic.
-+ */
-+int pf_ranged_cover_tick(struct pf_ranged_cover_state *state, int current_form,
-+    float body_damage, int target_present, float target_distance, int animation_busy,
-+    int ticks_per_second)
-+{
-+    if (!state)
-+        return 0;
-+    if (current_form != PF_RANGED || animation_busy || ticks_per_second <= 0 ||
-+        ticks_per_second > 1000 || !(body_damage >= 0.0f) ||
-+        (target_present && !(target_distance >= 0.0f)))
-+    {
-+        state->remaining_ticks = 0;
-+        state->cooldown_ticks = 0;
-+        return 0;
-+    }
-+    if (state->remaining_ticks > 0)
-+    {
-+        if (target_present && target_distance < 1.0f)
-+        {
-+            state->remaining_ticks = 0;
-+            state->cooldown_ticks = ticks_per_second * 2;
-+            return 0;
-+        }
-+        --state->remaining_ticks;
-+        if (!state->remaining_ticks)
-+            state->cooldown_ticks = ticks_per_second * 2;
-+        return 1;
-+    }
-+    if (state->cooldown_ticks > 0)
-+    {
-+        --state->cooldown_ticks;
-+        return 0;
-+    }
-+    if (pf_ranged_turtle_desire(1, 0.2f, 1.0f, 0, 0, body_damage,
-+            target_present, target_distance) > 0)
-+    {
-+        state->remaining_ticks = ticks_per_second * 5 - 1;
-+        return 1;
-+    }
-+    return 0;
-+}
-+
-+static int seconds_to_ticks(float seconds, int ticks_per_second)
-+{
-+    return (int)((float)ticks_per_second * seconds + 0.5f);
-+}
-+
-+void pf_tank_distance_damage_update(const struct pf_damage_properties *properties,
-+    struct pf_damage_state *state, const struct pf_damage_input *input,
-+    pf_submit_morph submit, void *world)
-+{
-+    float threshold;
-+    if (!properties || !state || !input || !input->properties_present ||
-+        !input->target_present || !input->target_flag)
-+        return;
-+    threshold = state->damage_ticks > 0 ? properties->sustain_threshold : properties->distance_threshold;
-+    if (input->melee_layer_executing)
-+        threshold *= 2.0f;
-+    if (!(input->target_distance >= threshold))
-+    {
-+        state->damage_ticks = 0;
-+        state->reset_ticks = 0;
-+        return;
-+    }
-+    if (input->target_stimulus == 3)
-+    {
-+        state->damage_ticks = (short)(state->damage_ticks + 1);
-+        state->reset_ticks = 0;
-+    }
-+    else if (state->damage_ticks > 0)
-+    {
-+        state->damage_ticks = (short)(state->damage_ticks + 1);
-+        state->reset_ticks = (short)(state->reset_ticks + 1);
-+        if (state->reset_ticks > seconds_to_ticks(properties->reset_seconds, input->ticks_per_second))
-+        {
-+            state->damage_ticks = 0;
-+            state->reset_ticks = 0;
-+        }
-+    }
-+    if (state->damage_ticks > seconds_to_ticks(properties->morph_seconds, input->ticks_per_second) &&
-+        input->current_form != PF_RANGED && input->ranged_morph_allowed && !input->animation_busy && submit &&
-+        submit(world, PF_RANGED, 1, 0))
-+    {
-+        state->damage_ticks = 0;
-+        state->reset_ticks = 0;
-+    }
-+}
-+
-+int pf_stalker_damage_form(float damage, float threshold, int player_damage_present,
-+    float player_distance, float morph_distance)
-+{
-+    if (!(damage > threshold) || !player_damage_present)
-+        return PF_NONE;
-+    return player_distance > morph_distance ? PF_RANGED : PF_TANK;
-+}
-+
-+int pf_ranged_proximity_form(int properties_present, float threshold, int target_present,
-+    float target_distance, int animation_busy, int tank_allowed, int stalker_allowed)
-+{
-+    if (!properties_present || !target_present || animation_busy)
-+        return PF_NONE;
-+    if (!(threshold > 0.0f))
-+        threshold = 2.0f;
-+    if (!(target_distance < threshold))
-+        return PF_NONE;
-+    if (tank_allowed)
-+        return PF_TANK;
-+    return stalker_allowed ? PF_STALKER : PF_NONE;
-+}
-+
-+int pf_climb_next_motor(int physics_mode, float ground_normal_z, int climb_ticks, int ticks_per_second)
-+{
-+    if (physics_mode != 1)
-+        return PF_MOTOR_NONE;
-+    if (ground_normal_z > 0.71f)
-+        return PF_GROUND;
-+    if (climb_ticks > seconds_to_ticks(0.25f, ticks_per_second))
-+        return PF_AIRBORNE;
-+    return PF_MOTOR_NONE;
-+}
-+
-+static void cross3d(const struct pf_vec3 *a, const struct pf_vec3 *b, struct pf_vec3 *result)
-+{
-+    float x;
-+    float y;
-+    x = a->y * b->z - a->z * b->y;
-+    y = a->z * b->x - a->x * b->z;
-+    result->z = a->x * b->y - a->y * b->x;
-+    result->x = x;
-+    result->y = y;
-+}
-+
-+int pf_climb_direction(const struct pf_vec3 *normal, const struct pf_vec3 *aiming,
-+    const struct pf_vec3 *movement, pf_normalize3d normalize, struct pf_vec3 *direction)
-+{
-+    struct pf_vec3 forward;
-+    struct pf_vec3 left;
-+    struct pf_vec3 fallback;
-+    float length_squared;
-+    if (!normal || !aiming || !movement || !normalize || !direction)
-+        return 0;
-+    length_squared = normal->x * normal->x + normal->y * normal->y + normal->z * normal->z;
-+    if (!(length_squared > 0.999f && length_squared < 1.001f))
-+        return 0;
-+    forward = *aiming;
-+    cross3d(normal, &forward, &left);
-+    if (normalize(&left) == 0.0f)
-+    {
-+        fallback.x = 0.0f;
-+        fallback.y = 0.0f;
-+        fallback.z = 1.0f;
-+        cross3d(normal, &fallback, &left);
-+        if (normalize(&left) == 0.0f)
-+        {
-+            fallback.x = 1.0f;
-+            fallback.z = 0.0f;
-+            cross3d(normal, &fallback, &left);
-+            normalize(&left);
-+        }
-+    }
-+    cross3d(&left, normal, &forward);
-+    normalize(&forward);
-+    direction->x = forward.x * movement->x + left.x * movement->y;
-+    direction->y = forward.y * movement->x + left.y * movement->y;
-+    direction->z = forward.z * movement->x + left.z * movement->y + movement->z;
-+    normalize(direction);
-+    return 1;
-+}
-+
-+int pf_replace_body(int actor, int target_form, int target_definition,
-+    const struct pf_body_ops *ops, void *world)
-+{
-+    struct pf_body before;
-+    struct pf_body after;
-+    int new_unit;
-+    if (!ops || !ops->read || !ops->spawn || !ops->prepare || !ops->attach || !ops->discard ||
-+        !valid_form(target_form) || target_definition == -1 || actor == -1 ||
-+        !ops->read(world, actor, &before) || !before.alive || before.actor != actor || before.unit == -1 ||
-+        !valid_form(before.form) || before.form == target_form)
-+        return PF_HANDOVER_INVALID;
-+    new_unit = -1;
-+    if (!ops->spawn(world, target_definition, &before, &new_unit))
-+    {
-+        if (new_unit != -1 && new_unit != before.unit)
-+            ops->discard(world, new_unit);
-+        return PF_HANDOVER_SPAWN_FAILED;
-+    }
-+    if (new_unit == -1 || new_unit == before.unit)
-+        return PF_HANDOVER_SPAWN_FAILED;
-+    if (!ops->prepare(world, new_unit, &before))
-+    {
-+        ops->discard(world, new_unit);
-+        return PF_HANDOVER_PREPARE_FAILED;
-+    }
-+    if (!ops->read(world, actor, &after) || after.actor != actor || after.unit != before.unit ||
-+        after.form != before.form || !after.alive)
-+    {
-+        ops->discard(world, new_unit);
-+        return PF_HANDOVER_SOURCE_CHANGED;
-+    }
-+    if (!ops->attach(world, actor, before.unit, new_unit))
-+    {
-+        ops->discard(world, new_unit);
-+        return PF_HANDOVER_ATTACH_FAILED;
-+    }
-+    ops->discard(world, before.unit);
-+    return PF_HANDOVER_OK;
-+}
 diff --git a/port/linux/game/pureform.h b/port/linux/game/pureform.h
 new file mode 100644
+index 0000000..ef07787
 --- /dev/null
 +++ b/port/linux/game/pureform.h
 @@ -0,0 +1,142 @@
@@ -2950,62 +2797,11 @@ new file mode 100644
 +}
 +#endif
 +#endif
-diff --git a/docs/flood_pureforms/README.md b/docs/flood_pureforms/README.md
-new file mode 100644
---- /dev/null
-+++ b/docs/flood_pureforms/README.md
-@@ -0,0 +1,9 @@
-+# Experimental pureform adapter
-+
-+The module is inactive until an actor is explicitly registered with loaded variants and compatible clips. It does not replace the game AI automatically. Registration is local-game only. An optional tank distance-damage rule requires explicit profile parameters and a player/enemy target policy; the reference field and perception mapping have not been independently verified against retail Halo 3. Optional ranged proximity and stalker damage rules use explicit thresholds. Stalker damage uses CE recent_body_damage, whose units are not verified against H3. Pending navigation decisions use an explicitly enabled surface-navigation provider or a fresh path_query callback. The callback must not mutate the engine and its motor field is overridden by actual body physics. flood_pureform_pending exposes the current intent. The surface provider searches up to 48 ordinary BSP faces, checks static sphere clearance, and steers through the unit-control hook without changing position or support. It does not replace pursuit tactics, handle jumps or plan around moving obstacles. Bindings are discarded before checkpoint loads and map changes.
-+
-+An optional flood_pureforms_test.bin file in the working data directory enables an authored test profile. Its 48-byte descriptor contains an exact palette count, three explicit palette slots, model checksums and node counts. Missing or incompatible descriptors leave automatic registration disabled. No tag names are searched. The loader uses explicit test tuning and re-registers matching actors after checkpoint reset. Android file placement and gameplay still require device verification.
-+
-+This patch has isolated native tests and 32-bit header checks; a complete game build and Android gameplay have not been validated. Actor attachment and animation completion must be checked in real scenarios. Static-BSP clearance does not validate all dynamic-object collisions.
-+
-+Reference revisions and notices are retained in THIRD_PARTY_NOTICES.txt.
-diff --git a/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt b/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt
-new file mode 100644
---- /dev/null
-+++ b/docs/flood_pureforms/THIRD_PARTY_NOTICES.txt
-@@ -0,0 +1,33 @@
-+Halo 3 reference and derived rules: summers-aaron/halo-3, revision fd0106503afb9ebc39af7321254bc7f27a9335b3
-+
-+MIT License (Amended)
-+
-+Copyright (c) 2026 Aaron Summers
-+
-+Permission is hereby granted, free of charge, to any person obtaining a copy
-+of this software and associated documentation files (the "Software"), to deal
-+in the Software without restriction, including without limitation the rights
-+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-+copies of the Software, and to permit persons to whom the Software is
-+furnished to do so, subject to the following conditions:
-+
-+The above copyright notice and this permission notice shall be included in all
-+copies or substantial portions of the Software.
-+
-+No permission is granted to any person who enjoys products made by 343
-+Industries or Halo Studios. Examples of enjoyment include, but are not limited
-+to: completing the Halo 4 campaign without embarrassment, purchasing the color
-+blue as a separate digital item, producing or consuming a forty-minute lore
-+breakdown of promotional imagery, or getting visibly excited over a footnote
-+in a licensed novel.
-+
-+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-+SOFTWARE.
-+
-+OpenCE climb reference: OpenCommunityEdition/OpenCE, revision a693b2156f1e5f4b3dac15b477570649faf0a69f
-+The OpenCE source block in the generated test harness retains its upstream licence; see the OpenCE repository root LICENSE. It is not included in the portable C library.
 diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
+index 4f720c4..e9a4842 100644
 --- a/source/ai/actor_looking.c
 +++ b/source/ai/actor_looking.c
-@@ -1105,6 +1105,9 @@
+@@ -1105,6 +1105,9 @@ static boolean actor_look_decode_direction(
  	{
  		real magnitude_squared = magnitude_squared3d(direction);
  
@@ -3015,10 +2811,482 @@ diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
  		if (!valid_realcmp(magnitude_squared, 1.0f))
  		{
  			real magnitude = square_root(magnitude_squared);
+diff --git a/source/ai/actors.c b/source/ai/actors.c
+index cb3a7ea..0f7c74c 100644
+--- a/source/ai/actors.c
++++ b/source/ai/actors.c
+@@ -280,10 +280,14 @@ symbols in this file:
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
+ #include "actors.h"
+ #include "actor_definitions.h"
++#include "coop_enemies.h"
++#include "cutscene/cinematics.h"
++#include <string.h>
+ #include "actor_placement.h"
+ #include "actor_types.h"
+ #include "encounters.h"
+@@ -562,6 +566,283 @@ short const global_movement_animation_states[NUMBER_OF_ACTOR_MOVEMENT_TYPES] =
+ 
+ /* ---------- public code */
+ 
++/* C40 only. The originals retain their encounter counts, command lists and
++   vehicle seats. A successful placement earns one support request. */
++enum { SQ_QUEUE = 384, SQ_GRUNT = -2, SQ_REACT = -3, SQ_ACTIVE_LIMIT = 26 };
++struct sq_request {
++	real_point3d point;
++	real facing;
++	long ready;
++	short sector, source, squad, kind, remaining, tries;
++};
++static struct sq_request sq_pending[SQ_QUEUE];
++static short sq_cursor, sq_inflight;
++static long sq_tick;
++
++static void sq_reset(void)
++{
++	memset(sq_pending, 0, sizeof(sq_pending));
++	sq_cursor = sq_inflight = 0;
++	sq_tick = NONE;
++}
++
++static struct scenario *sq_scenario(void)
++{
++	struct scenario *s;
++	if (game_connection() != _game_connection_local)
++		return NULL;
++	s = global_scenario_get();
++	if (!s || s->ai_actor_palette.count != 52 || s->ai_encounters.count != 80 ||
++		s->structure_bsp_references.count != 13)
++		return NULL;
++	if (strcmp(TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, 79, struct encounter_definition)->name, "plus9"))
++		return NULL;
++	return s;
++}
++
++static struct squad_definition *sq_def(struct scenario *s, short enc, short squad)
++{
++	struct encounter_definition *e;
++	if (enc < 0 || enc >= s->ai_encounters.count) return NULL;
++	e = TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, enc, struct encounter_definition);
++	if (squad < 0 || squad >= e->squads.count) return NULL;
++	return TAG_BLOCK_GET_ELEMENT(&e->squads, squad, struct squad_definition);
++}
++
++static short sq_kind(short palette, boolean promoted)
++{
++	switch (palette)
++	{
++	case 1: case 34: return 34;	/* commander */
++	case 2: case 3: case 5: return promoted ? 51 : 50;
++	case 37: return 36;	/* stealth major */
++	case 6: case 7: case 10: case 35: return SQ_GRUNT;
++	default: return NONE;
++	}
++}
++
++static short sq_helper(short sector)
++{
++	switch (sector)
++	{
++	case 0: return 73;
++	case 1: return 74;
++	case 2: return 75;
++	case 9: return 79;
++	case 10: return 77;
++	default: return NONE;
++	}
++}
++
++static void sq_queue(short sector, short enc, short squad, short kind, real_point3d const *point, real facing)
++{
++	short i;
++	long now = game_time_get();
++	if (now < sq_tick) sq_reset();
++	if (sq_helper(sector) == NONE) return;
++	for (i = 0; i < SQ_QUEUE; ++i)
++	{
++		struct sq_request *r = &sq_pending[i];
++		if (r->remaining) continue;
++		r->source = enc;
++		r->squad = squad;
++		r->kind = kind;
++		r->point = *point;
++		r->facing = facing;
++		r->tries = 0;
++		r->sector = sector;
++		r->remaining = kind == SQ_GRUNT ? 3 : kind == SQ_REACT ? 2 : 1;
++		r->ready = now + (kind == SQ_REACT ? 24 : 2);
++		++sq_inflight;
++		return;
++	}
++}
++
++static void sq_origin(long encounter_index, long squad_index, struct actor_starting_location const *location, boolean promoted)
++{
++	struct scenario *s;
++	struct squad_definition *definition;
++	short enc, kind, sector;
++	if (encounter_index == NONE || !location) return;
++	enc = DATUM_INDEX_TO_ABSOLUTE_INDEX(encounter_index);
++	if (enc < 0 || enc >= 67 || !(s = sq_scenario())) return;
++	definition = sq_def(s, enc, (short)squad_index);
++	if (!definition) return;
++	kind = sq_kind(definition->actor_palette_index, promoted);
++	if (kind == NONE) return;
++	sector = TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, enc, struct encounter_definition)->runtime_structure_bsp_reference_index;
++	if (sq_helper(sector) == NONE) sector = global_structure_bsp_index_get();
++	sq_queue(sector, enc, (short)squad_index, kind, &location->position, location->facing);
++}
++
++/* Parse only the per-source escort names. Reinforcement, gold guard, Flood
++   and other custom squads have no originating pair and cannot recurse. */
++static boolean sq_group(struct scenario *s, struct actor_datum const *a, short *enc, short *squad)
++{
++	struct squad_definition *d;
++	const char *n;
++	long idx = a->meta.stored_prevehicle_encounter ? a->meta.prevehicle_encounter_index : a->meta.encounter_index;
++	if (idx == NONE) return FALSE;
++	*enc = DATUM_INDEX_TO_ABSOLUTE_INDEX(idx);
++	*squad = a->meta.stored_prevehicle_encounter ? a->meta.prevehicle_squad_index : a->meta.squad_index;
++	d = sq_def(s, *enc, *squad);
++	if (!d) return FALSE;
++	if (*enc < 67) return sq_kind(d->actor_palette_index, FALSE) >= 0;
++	n = d->name;
++	if (*enc < 73 || n[0] != 's' || n[1] != 'q' || n[4] != '_' || n[7] ||
++		n[2] < '0' || n[2] > '9' || n[3] < '0' || n[3] > '9' ||
++		n[5] < '0' || n[5] > '9' || n[6] < '0' || n[6] > '9') return FALSE;
++	*enc = (short)(10 * (n[2] - '0') + n[3] - '0');
++	*squad = (short)(10 * (n[5] - '0') + n[6] - '0');
++	return *enc < 67 && sq_def(s, *enc, *squad) != NULL;
++}
++
++static void sq_death(struct actor_datum *a, struct unit_datum *u)
++{
++	struct actor_iterator it;
++	struct actor_datum *other;
++	struct scenario *s;
++	short enc, squad, e, q, i;
++	if (!u || !TEST_FLAG(u->object.damage_flags, _object_dead_bit) || a->meta.erase_next_tick ||
++		!(s = sq_scenario()) || !sq_group(s, a, &enc, &squad)) return;
++	actor_iterator_new(&it, FALSE);
++	while ((other = actor_iterator_next(&it)) != NULL)
++		if (other != a && sq_group(s, other, &e, &q) && e == enc && q == squad)
++			return;
++	/* A surviving queued escort is part of the squad, too. */
++	for (i = 0; i < SQ_QUEUE; ++i)
++		if (sq_pending[i].remaining && sq_pending[i].source == enc && sq_pending[i].squad == squad)
++			return;
++	sq_queue(global_structure_bsp_index_get(), enc, squad, SQ_REACT, &u->object.position, 0.0f);
++}
++
++static short sq_destination(struct scenario *s, short helper, struct sq_request const *r, short palette)
++{
++	struct encounter_definition *e = TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, helper, struct encounter_definition);
++	short i;
++	char key[8] = "sq00_00";
++	char const *name = key;
++	key[2] += (char)(r->source/10);
++	key[3] += (char)(r->source%10);
++	key[5] += (char)(r->squad/10);
++	key[6] += (char)(r->squad%10);
++	if (r->kind == SQ_REACT) name = "sq_react";
++	if (r->kind == SQ_GRUNT) name = palette == 8 ? "sq_g" : "sq_k";
++	for (i = 0; i < e->squads.count; ++i)
++		if (!strcmp(TAG_BLOCK_GET_ELEMENT(&e->squads, i, struct squad_definition)->name, name))
++			return i;
++	return NONE;
++}
++
++/* Try the engine's collision-checked formation rings. Never fall back to
++   overlapping a wall, a biped or a vehicle. Airborne pilots/deaths can
++   fall back to their own squad start and nearby firing positions. */
++static boolean sq_spawn(struct scenario *s, struct sq_request *r, struct unit_datum *player, long player_unit)
++{
++	struct actor_starting_location location;
++	struct tag_reference *variant;
++	struct encounter_definition *source;
++	struct squad_definition *squad;
++	short helper, dest, palette, j;
++	real_point3d anchor;
++	long actor_index;
++	helper = sq_helper(r->sector);
++	if (helper == NONE) return FALSE;
++	palette = r->kind == SQ_GRUNT ? (r->remaining == 3 ? 8 : 46) : r->kind == SQ_REACT ? 50 : r->kind;
++	dest = sq_destination(s, helper, r, palette);
++	if (dest == NONE) return FALSE;
++	variant = TAG_BLOCK_GET_ELEMENT(&s->ai_actor_palette, palette, struct tag_reference);
++	if (variant->index == NONE) return FALSE;
++	source = TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, r->source, struct encounter_definition);
++	squad = sq_def(s, r->source, r->squad);
++	if (!squad) return FALSE;
++	anchor = r->point;
++	if (r->tries && (r->tries % 3) == 1 && squad->starting_locations.count)
++	{
++		j = (short)((r->tries/3) % squad->starting_locations.count);
++		anchor = TAG_BLOCK_GET_ELEMENT(&squad->starting_locations,j,struct actor_starting_location)->position;
++	}
++	else if (r->tries && (r->tries % 3) == 2 && source->firing_positions.count)
++	{
++		j = (short)(((r->tries/3) * 7) % source->firing_positions.count);
++		anchor = TAG_BLOCK_GET_ELEMENT(&source->firing_positions,j,struct firing_position_definition)->position;
++	}
++	memset(&location, 0, sizeof(location));
++	if (!coop_enemies_spread_position(&anchor, (short)(1+r->remaining+r->tries+r->squad), NULL, &location.position))
++		return FALSE;
++	if (distance3d(&location.position, &player->object.position) < (r->kind == SQ_REACT ? 2.8f : 1.8f))
++		return FALSE;
++	location.facing = r->facing;
++	location.cluster_index = NONE;
++	location.noncombat_sequence_id = NONE;
++	location.default_state = actor_default_state_alert;
++	location.initial_state = actor_default_state_alert;
++	location.actor_variant_index = NONE;
++	location.command_list_index = NONE;
++	actor_index = actor_place(variant->index, helper, dest, &location, FALSE, 0);
++	if (actor_index == NONE) return FALSE;
++	encounter_update_status(helper);
++	if (r->kind == SQ_REACT)
++	{
++		long prop;
++		encounter_force_activate(helper);
++		prop = prop_get_base_by_unit_index(actor_index, player_unit, TRUE, FALSE);
++		if (prop != NONE) actor_handle_unit_effect(actor_index, prop, _ai_unit_effect_magic_sight);
++	}
++	return TRUE;
++}
++
++static void sq_dispatch(void)
++{
++	struct scenario *s;
++	struct player_datum *p;
++	struct unit_datum *player;
++	struct actor_iterator it;
++	struct actor_datum *a;
++	short i, live = 0, sector;
++	long player_index, now;
++	if (!sq_inflight) return;
++	now = game_time_get();
++	if (now < sq_tick || !(s = sq_scenario())) { sq_reset(); return; }
++	sq_tick = now;
++	if (now % 4 || cinematic_in_progress() || actor_data->actual_count >= MAXIMUM_ACTORS - 24) return;
++	player_index = local_player_get_player_index(0);
++	if (player_index == NONE || !(p = player_try_and_get(player_index)) || p->unit_index == NONE) return;
++	player = unit_try_and_get(p->unit_index);
++	if (!player || TEST_FLAG(player->object.damage_flags, _object_dead_bit)) return;
++	sector = global_structure_bsp_index_get();
++	actor_iterator_new(&it, TRUE);
++	while ((a = actor_iterator_next(&it)) != NULL)
++		if (a->meta.encounter_index != NONE && DATUM_INDEX_TO_ABSOLUTE_INDEX(a->meta.encounter_index) >= 73 &&
++			++live >= SQ_ACTIVE_LIMIT)
++			return;
++	for (i = 0; i < SQ_QUEUE && sq_inflight; ++i)
++	{
++		struct sq_request *r = &sq_pending[sq_cursor];
++		sq_cursor = (short)((sq_cursor+1)%SQ_QUEUE);
++		if (!r->remaining) continue;
++		if (r->sector != sector)
++		{
++			if (now > r->ready + 1800) { r->remaining = 0; --sq_inflight; }
++			continue;
++		}
++		if (now < r->ready) continue;
++		if (sq_spawn(s, r, player, p->unit_index))
++		{
++			if (!--r->remaining) --sq_inflight;
++			r->tries = 0;
++			r->ready = now + (r->kind == SQ_REACT ? 5 : 12);
++		}
++		else
++		{
++			if (++r->tries >= 24) { r->remaining = 0; --sq_inflight; }
++			r->ready = now + 15;
++		}
++		break;
++	}
++}
++
++
+ void actors_initialize(
+ 	void)
+ {
+@@ -588,6 +869,7 @@ void actors_dispose(
+ void actors_initialize_for_new_map(
+ 	void)
+ {
++	sq_reset();
+ 	data_make_valid(actor_data);
+ 	data_make_valid(swarm_data);
+ 	data_make_valid(swarm_component_data);
+@@ -2843,6 +3125,7 @@ long actor_place(
+ 		}
+ 		else
+ 		{
++			sq_origin(encounter_index, squad_index, starting_location, upgrade_major);
+ 			actor_verify_activation(actor_index);
+ 		}
+ 
+@@ -3412,6 +3695,7 @@ void actor_died(
+ 		}
+ 	}
+ 
++	sq_death(actor, unit);
+ 	actor_delete(actor_index, TRUE);
+ 	if (encounter_index != NONE)
+ 	{
+@@ -4153,6 +4437,9 @@ static void actor_unit_control(
+ 	control_data.grenade_index = NONE;
+ 	control_data.zoom_level = NONE;
+ 
++	/* port: steer registered surface routes before the unit receives this control. */
++	flood_pureform_control(actor_index, &control_data);
++
+ 	if (!actor->state.flying)
+ 	{
+ 		match_vassert(
+@@ -4276,6 +4563,7 @@ void actors_update(
+ 	struct actor_iterator iterator;
+ 	struct actor_datum *actor;
+ 
++	sq_dispatch();
+ 	ai_globals->last_highest_service_timer = ai_globals->current_highest_service_timer;
+ 	ai_globals->current_highest_service_timer = 0;
+ 	ai_globals->time_given_this_frame = FALSE;
+@@ -4294,6 +4582,8 @@ void actors_update(
+ 		else if (actor->state.mode > _actor_mode_braindead)
+ 		{
+ 			actor_update(iterator.index);
++			/* port: commit a registered morph after the actor update releases its unit. */
++			flood_pureform_actor_tick(iterator.index);
+ 		}
+ 	}
+ 
+diff --git a/source/ai/ai.c b/source/ai/ai.c
+index d78094b..e79c641 100644
+--- a/source/ai/ai.c
++++ b/source/ai/ai.c
+@@ -200,6 +200,7 @@ symbols in this file:
+ #define REAL_MATH_EXTERNAL_POINT_FROM_LINE3D
+ #define REAL_MATH_EXTERNAL_NORMALIZE3D
+ #define COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "cseries/errors.h"
+ #include "cseries/profile.h"
+@@ -238,6 +239,7 @@ symbols in this file:
+ #include "tag_files/tag_files.h"
+ #include "tag_files/tag_groups.h"
+ 
++#include <string.h>
+ #include <stddef.h>
+ 
+ #undef COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
+@@ -531,6 +533,8 @@ void ai_dispose(
+ void ai_dispose_from_old_map(
+ 	void)
+ {
++	/* port: sidecar references belong to this map only. */
++	flood_pureform_reset();
+ 	ai_communication_dispose_from_old_map();
+ 	ai_script_dispose_from_old_map();
+ 	encounters_dispose_from_old_map();
+@@ -873,6 +877,67 @@ boolean ai_release_inactive_encounters(
+ 	return released;
+ }
+ 
++/* Local c40 test only. The normal seat search still checks the door,
++   animation, speed, standing player and use action. Never evict a human. */
++static boolean ice_enemy_driver(long driver_index, long player_unit_index, boolean immediate)
++{
++	struct scenario *scenario;
++	struct unit_datum *driver, *rider, *vehicle;
++	struct unit_definition *definition;
++	struct unit_seat *seat;
++	long vehicle_index;
++	short pilot_seat, player_seat = NONE;
++
++	if (game_connection() != _game_connection_local || driver_index == NONE)
++		return FALSE;
++	scenario = global_scenario_get();
++	if (!scenario || scenario->structure_bsp_references.count != 13 ||
++        !((scenario->ai_actor_palette.count == 52 && scenario->ai_encounters.count == 80) ||
++          (scenario->ai_actor_palette.count == 50 && scenario->ai_encounters.count == 79)))
++		return FALSE;
++	driver = unit_try_and_get(driver_index);
++	rider = unit_try_and_get(player_unit_index);
++	if (!driver || !rider || driver->unit.player_index != NONE ||
++		driver->unit.actor_index == NONE || rider->unit.player_index == NONE ||
++		rider->object.parent_object_index != NONE || driver->object.type != _object_type_biped ||
++		rider->object.type != _object_type_biped)
++		return FALSE;
++	vehicle_index = driver->object.parent_object_index;
++	pilot_seat = driver->unit.parent_seat_index;
++	if (vehicle_index == NONE || pilot_seat < 0)
++		return FALSE;
++	vehicle = unit_try_and_get(vehicle_index);
++	if (!vehicle || vehicle->object.type != _object_type_vehicle ||
++		vehicle->unit.driver_object_index != driver_index)
++		return FALSE;
++	definition = unit_definition_get(vehicle->definition_index);
++	if (pilot_seat >= definition->unit.seats.count)
++		return FALSE;
++	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, pilot_seat, struct unit_seat);
++	if (!TEST_FLAG(seat->flags, _unit_seat_driver_bit) ||
++		(strcmp(seat->label, "B-driver") && strcmp(seat->label, "G-driver") &&
++		 strcmp(seat->label, "G-driver elite") && strcmp(seat->label, "wraith-driver")))
++		return FALSE;
++	if (!immediate)
++		return TRUE;
++	/* On the second lookup the seat query only probes us with immediate == FALSE. */
++	if (unit_find_nearby_seat(player_unit_index, vehicle_index, &player_seat) !=
++		_unit_nearby_seat_occupied || player_seat < 0 || player_seat >= definition->unit.seats.count)
++		return FALSE;
++	seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, player_seat, struct unit_seat);
++	if (!TEST_FLAG(seat->flags, _unit_seat_driver_bit))
++		return FALSE;
++	ai_handle_exit_vehicle(driver_index, vehicle_index);
++	unit_exit_seat_end(driver_index);
++	/* Recheck both objects after detaching, even in a single-player game. */
++	rider = unit_try_and_get(player_unit_index);
++	vehicle = unit_try_and_get(vehicle_index);
++	if (!rider || !vehicle || rider->object.parent_object_index != NONE ||
++		vehicle->unit.driver_object_index != NONE)
++		return FALSE;
++	return unit_enter_seat(player_unit_index, vehicle_index, player_seat);
++}
++
+ boolean ai_try_vehicle_eviction(
+ 	long actor_index,
+ 	long entering_unit_index,
+@@ -885,6 +950,10 @@ boolean ai_try_vehicle_eviction(
+ 	{
+ 		struct unit_datum *entering_unit = unit_get(entering_unit_index);
+ 
++		if (entering_unit->unit.player_index != NONE &&
++			game_team_is_enemy(entering_unit->object.owner_team_index, actor->meta.team_index))
++			return ice_enemy_driver(actor->meta.unit_index, entering_unit_index, immediate);
++
+ 		if (entering_unit->unit.player_index != NONE &&
+ 			!game_team_is_enemy(
+ 				entering_unit->object.owner_team_index,
+@@ -1897,6 +1966,8 @@ boolean ai_consider_major_upgrade(
+ void ai_initialize_for_new_map(
+ 	void)
+ {
++	/* port: sidecar references belong to this map only. */
++	flood_pureform_reset();
+ 	csmemset(ai_globals, 0, sizeof(struct ai_globals));
+ 
+ 	ai_globals->ai_active = TRUE;
 diff --git a/source/items/weapons.c b/source/items/weapons.c
+index c1068fc..99dcf87 100644
 --- a/source/items/weapons.c
 +++ b/source/items/weapons.c
-@@ -200,6 +200,11 @@
+@@ -200,8 +200,13 @@ symbols in this file:
  
  /* ---------- headers */
  
@@ -3030,7 +3298,9 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
 +#include "scenario/scenario_definitions.h"
 +#include <string.h>
  
-@@ -731,7 +736,9 @@
+ #include "equipment.h"
+ #include "weapon_datum_flags.h"
+@@ -731,7 +736,9 @@ boolean weapon_aim(
  		struct weapon_trigger *trigger = weapon_trigger_get(weapon, trigger_index);
  		struct weapon_trigger_definition *trigger_definition = TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, trigger_index, struct weapon_trigger_definition);
  
@@ -3041,7 +3311,7 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
  		match_assert_valid_real_normal3d("c:\\halo\\SOURCE\\items\\weapons.c", 1301, result_aim_vector);
  
  		result = TRUE;
-@@ -2392,6 +2399,67 @@
+@@ -2392,6 +2399,68 @@ static void projectile_distribute(
  	return;
  }
  
@@ -3071,8 +3341,9 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
 +		driver->object.parent_object_index != vehicle_index)
 +		return FALSE;
 +	scenario = global_scenario_get();
-+	if (!scenario || scenario->ai_actor_palette.count != 50 ||
-+		scenario->ai_encounters.count != 79 || scenario->structure_bsp_references.count != 13)
++	if (!scenario || scenario->structure_bsp_references.count != 13 ||
++        !((scenario->ai_actor_palette.count == 52 && scenario->ai_encounters.count == 80) ||
++          (scenario->ai_actor_palette.count == 50 && scenario->ai_encounters.count == 79)))
 +		return FALSE;
 +	index = driver->unit.parent_seat_index;
 +	definition = unit_definition_get(vehicle->definition_index);
@@ -3109,7 +3380,7 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
  /* port: the player's pre-spread ray, following trigger_create_projectiles'
  origin, offset, autoaim and weapon-origin rules, without creating a shot. */
  boolean weapon_get_projectile_ray(long weapon_index, short trigger_index, real_point3d *origin, real_vector3d *forward)
-@@ -2561,6 +2629,31 @@
+@@ -2561,6 +2630,31 @@ static void trigger_create_projectiles(
  			origin= markers[marker_index].matrix.position;
  		}
  
@@ -3141,3 +3412,85 @@ diff --git a/source/items/weapons.c b/source/items/weapons.c
  		if (trigger_index==0 && weapon->weapon.alternate_shots_loaded>0)
  		{
  			struct weapon_trigger_definition *secondary_trigger_definition= TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, 1, struct weapon_trigger_definition);
+diff --git a/source/saved games/game_state.c b/source/saved games/game_state.c
+index 1095541..767cd0f 100644
+--- a/source/saved games/game_state.c	
++++ b/source/saved games/game_state.c	
+@@ -94,6 +94,7 @@ symbols in this file:
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "dualsense_game.h" /* port: port/linux/game/dualsense_game.c */
+ #include "cseries_windows.h"
+@@ -266,6 +267,9 @@ static void game_state_call_before_load_procs(
+ 	game_state_before_load_proc *proc = before_load_procs;
+ 	long i;
+ 
++	/* port: discard pending bodies and animation events before restoring actor handles. */
++	flood_pureform_reset();
++
+ 	for (i =NUMBEROF(before_load_procs); i>0; i--, proc++)
+ 	{
+ 		(*proc)();
+diff --git a/source/units/units.c b/source/units/units.c
+index b415522..49d56fa 100644
+--- a/source/units/units.c
++++ b/source/units/units.c
+@@ -643,6 +643,7 @@ symbols in this file:
+ 
+ /* ---------- headers */
+ 
++#include "flood_pureform.h" /* port: port/linux/game/flood_pureform.c */
+ #include "cseries.h"
+ #include "infection.h" /* port: port/linux/game/infection.c */
+ #include "units.h"
+@@ -3078,6 +3079,23 @@ boolean unit_can_enter_seat(
+ 		child_object_index = child_object->object.next_object_index;
+ 	}
+ 
++	/* Ghost drivers have two mutually exclusive animation seats. Report the
++	   actual occupant of the other driver slot without permitting entry. */
++	if (!result && occupant_unit_index && occupant_index == NONE &&
++		unit->unit.player_index != NONE && target_unit->object.type == _object_type_vehicle &&
++		target_unit->unit.driver_object_index != NONE && game_connection() == _game_connection_local)
++	{
++		struct unit_definition *definition = unit_definition_get(target_unit->definition_index);
++		if (seat_index >= 0 && seat_index < definition->unit.seats.count)
++		{
++			struct unit_seat *seat = TAG_BLOCK_GET_ELEMENT(&definition->unit.seats, seat_index, struct unit_seat);
++			if (!_stricmp(seat->label, "G-driver") &&
++				game_team_is_enemy(unit->object.owner_team_index,
++					unit_get(target_unit->unit.driver_object_index)->object.owner_team_index))
++				occupant_index = target_unit->unit.driver_object_index;
++		}
++	}
++
+ 	if (occupant_unit_index)
+ 	{
+ 		*occupant_unit_index = occupant_index;
+@@ -10262,6 +10280,11 @@ static short unit_animation_update(
+ 	struct animation_state *animation)
+ {
+ 	long sound_index;
++	/* port: keep the completed clip identity even if its updater clears the state. */
++	struct unit_datum *flood_unit = unit_get(unit_index);
++	long flood_graph = animation_graph_index;
++	short flood_animation = animation->index;
++	boolean flood_base_animation = animation == &flood_unit->object.animation.state;
+ 	short result = animation_update_internal(
+ 		1,
+ 		animation_graph_index,
+@@ -10279,6 +10302,11 @@ static short unit_animation_update(
+ 			1.f);
+ 	}
+ 
++	/* port: queue only; deleting a body inside its animation update would invalidate its caller. */
++	if (result == 2 && flood_base_animation &&
++		flood_unit->unit.animation.state == _unit_state_user_animation)
++		flood_pureform_animation_finished(unit_index, flood_graph, flood_animation);
++
+ 	return result;
+ }
+ 
