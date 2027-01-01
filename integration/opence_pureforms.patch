@@ -2797,6 +2797,43 @@ index 0000000..ef07787
 +}
 +#endif
 +#endif
+diff --git a/source/ai/actor_combat.c b/source/ai/actor_combat.c
+index 819e626..55f54ba 100644
+--- a/source/ai/actor_combat.c
++++ b/source/ai/actor_combat.c
+@@ -2303,10 +2303,20 @@ void actor_combat_update(
+ 				NULL,
+ 				NULL,
+ 				&linear);
+-			match_assert(
+-				"c:\\halo\\SOURCE\\ai\\actor_combat.c",
+-				784,
+-				aiming_success);
++			if (!aiming_success)
++			{
++				/* The target was aimable from the head, but burst spread, lead,
++				 * the muzzle position or a second trigger can invalidate that
++				 * solution. Abandon this burst and acquire a fresh one next
++				 * update. Do not release an already held plasma charge. */
++				actor->control.fire_state = _actor_fire_state_none;
++				actor->control.fire_state_timer = 0;
++				actor->control.fire_burst_secondary = FALSE;
++				actor->control.aiming_at_fire_target = TRUE;
++				actor->control.burst_aim_vector = actor->control.current_fire_target_aim_vector;
++				firing_decision = _firing_outside_range;
++				goto update_weapon_triggers;
++			}
+ 			match_assert_valid_real_normal3d(
+ 				"c:\\halo\\SOURCE\\ai\\actor_combat.c",
+ 				785,
+@@ -2361,6 +2371,7 @@ void actor_combat_update(
+ 			}
+ 		}
+ 
++update_weapon_triggers:
+ 		{
+ 			boolean primary_trigger = FALSE;
+ 			boolean secondary_trigger = FALSE;
 diff --git a/source/ai/actor_looking.c b/source/ai/actor_looking.c
 index 4f720c4..e9a4842 100644
 --- a/source/ai/actor_looking.c
@@ -2812,7 +2849,7 @@ index 4f720c4..e9a4842 100644
  		{
  			real magnitude = square_root(magnitude_squared);
 diff --git a/source/ai/actors.c b/source/ai/actors.c
-index cb3a7ea..0f7c74c 100644
+index cb3a7ea..3286bbc 100644
 --- a/source/ai/actors.c
 +++ b/source/ai/actors.c
 @@ -280,10 +280,14 @@ symbols in this file:
@@ -2830,7 +2867,7 @@ index cb3a7ea..0f7c74c 100644
  #include "actor_placement.h"
  #include "actor_types.h"
  #include "encounters.h"
-@@ -562,6 +566,283 @@ short const global_movement_animation_states[NUMBER_OF_ACTOR_MOVEMENT_TYPES] =
+@@ -562,6 +566,353 @@ short const global_movement_animation_states[NUMBER_OF_ACTOR_MOVEMENT_TYPES] =
  
  /* ---------- public code */
  
@@ -2846,12 +2883,22 @@ index cb3a7ea..0f7c74c 100644
 +static struct sq_request sq_pending[SQ_QUEUE];
 +static short sq_cursor, sq_inflight;
 +static long sq_tick;
++/* One response per source squad. Zero is unclaimed; ticks are stored +1. */
++static long sq_responded[67][64];
++/* c3_base_tier_2 moves two Elite squads into mixed cleaners_i. Keep
++   both salted handles, not just the recyclable actor slot. */
++static struct sq_migrant {
++	long actor, unit, tick;
++	short squad;
++} sq_migrants[MAXIMUM_ACTORS];
 +
 +static void sq_reset(void)
 +{
 +	memset(sq_pending, 0, sizeof(sq_pending));
 +	sq_cursor = sq_inflight = 0;
 +	sq_tick = NONE;
++	memset(sq_responded, 0, sizeof(sq_responded));
++	memset(sq_migrants, 0, sizeof(sq_migrants));
 +}
 +
 +static struct scenario *sq_scenario(void)
@@ -2902,11 +2949,28 @@ index cb3a7ea..0f7c74c 100644
 +	}
 +}
 +
++static void sq_rewind(long now)
++{
++	short i, j;
++	memset(sq_pending, 0, sizeof(sq_pending));
++	sq_cursor = sq_inflight = 0;
++	sq_tick = now;
++	for (i = 0; i < MAXIMUM_ACTORS; ++i)
++		if (sq_migrants[i].tick > now + 1) sq_migrants[i].tick = 0;
++	for (i = 0; i < 67; ++i)
++		for (j = 0; j < 64; ++j)
++			if (sq_responded[i][j] > now + 1)
++				sq_responded[i][j] = 0;
++}
++
 +static void sq_queue(short sector, short enc, short squad, short kind, real_point3d const *point, real facing)
 +{
 +	short i;
 +	long now = game_time_get();
-+	if (now < sq_tick) sq_reset();
++	if (now < sq_tick) sq_rewind(now);
++	sq_tick = now;
++	if (kind == SQ_REACT && (enc < 0 || enc >= 67 || squad < 0 || squad >= 64 ||
++		sq_responded[enc][squad])) return;
 +	if (sq_helper(sector) == NONE) return;
 +	for (i = 0; i < SQ_QUEUE; ++i)
 +	{
@@ -2921,12 +2985,13 @@ index cb3a7ea..0f7c74c 100644
 +		r->sector = sector;
 +		r->remaining = kind == SQ_GRUNT ? 3 : kind == SQ_REACT ? 2 : 1;
 +		r->ready = now + (kind == SQ_REACT ? 24 : 2);
++		if (kind == SQ_REACT) sq_responded[enc][squad] = now + 1;
 +		++sq_inflight;
 +		return;
 +	}
 +}
 +
-+static void sq_origin(long encounter_index, long squad_index, struct actor_starting_location const *location, boolean promoted)
++static void sq_origin(long actor_index, long unit_index, long encounter_index, long squad_index, struct actor_starting_location const *location, boolean promoted)
 +{
 +	struct scenario *s;
 +	struct squad_definition *definition;
@@ -2938,6 +3003,23 @@ index cb3a7ea..0f7c74c 100644
 +	if (!definition) return;
 +	kind = sq_kind(definition->actor_palette_index, promoted);
 +	if (kind == NONE) return;
++	if (enc == 6 && (squad_index == 6 || squad_index == 9) && kind >= 0 &&
++		actor_index != NONE && unit_index != NONE)
++	{
++		long now = game_time_get();
++		short i;
++		if (now < sq_tick) sq_rewind(now);
++		for (i = 0; i < MAXIMUM_ACTORS; ++i)
++		{
++			struct sq_migrant *m = &sq_migrants[i];
++			if (m->tick) continue;
++			m->actor = actor_index;
++			m->unit = unit_index;
++			m->squad = (short)squad_index;
++			m->tick = now + 1;
++			break;
++		}
++	}
 +	sector = TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, enc, struct encounter_definition)->runtime_structure_bsp_reference_index;
 +	if (sq_helper(sector) == NONE) sector = global_structure_bsp_index_get();
 +	sq_queue(sector, enc, (short)squad_index, kind, &location->position, location->facing);
@@ -2945,7 +3027,7 @@ index cb3a7ea..0f7c74c 100644
 +
 +/* Parse only the per-source escort names. Reinforcement, gold guard, Flood
 +   and other custom squads have no originating pair and cannot recurse. */
-+static boolean sq_group(struct scenario *s, struct actor_datum const *a, short *enc, short *squad)
++static boolean sq_group(struct scenario *s, long actor_index, struct actor_datum const *a, short *enc, short *squad)
 +{
 +	struct squad_definition *d;
 +	const char *n;
@@ -2953,6 +3035,18 @@ index cb3a7ea..0f7c74c 100644
 +	if (idx == NONE) return FALSE;
 +	*enc = DATUM_INDEX_TO_ABSOLUTE_INDEX(idx);
 +	*squad = a->meta.stored_prevehicle_encounter ? a->meta.prevehicle_squad_index : a->meta.squad_index;
++	if (*enc == 7 && *squad == 9)
++	{
++		short i;
++		for (i = 0; i < MAXIMUM_ACTORS; ++i)
++		{
++			struct sq_migrant const *m = &sq_migrants[i];
++			if (!m->tick || m->actor != actor_index || m->unit != a->meta.unit_index) continue;
++			*enc = 6;
++			*squad = m->squad;
++			break;
++		}
++	}
 +	d = sq_def(s, *enc, *squad);
 +	if (!d) return FALSE;
 +	if (*enc < 67) return sq_kind(d->actor_palette_index, FALSE) >= 0;
@@ -2965,17 +3059,19 @@ index cb3a7ea..0f7c74c 100644
 +	return *enc < 67 && sq_def(s, *enc, *squad) != NULL;
 +}
 +
-+static void sq_death(struct actor_datum *a, struct unit_datum *u)
++static void sq_death(long actor_index, struct actor_datum *a, struct unit_datum *u)
 +{
 +	struct actor_iterator it;
 +	struct actor_datum *other;
 +	struct scenario *s;
 +	short enc, squad, e, q, i;
 +	if (!u || !TEST_FLAG(u->object.damage_flags, _object_dead_bit) || a->meta.erase_next_tick ||
-+		!(s = sq_scenario()) || !sq_group(s, a, &enc, &squad)) return;
++		!(s = sq_scenario())) return;
++	if (game_time_get() < sq_tick) sq_rewind(game_time_get());
++	if (!sq_group(s, actor_index, a, &enc, &squad)) return;
 +	actor_iterator_new(&it, FALSE);
 +	while ((other = actor_iterator_next(&it)) != NULL)
-+		if (other != a && sq_group(s, other, &e, &q) && e == enc && q == squad)
++		if (other != a && sq_group(s, it.index, other, &e, &q) && e == enc && q == squad)
 +			return;
 +	/* A surviving queued escort is part of the squad, too. */
 +	for (i = 0; i < SQ_QUEUE; ++i)
@@ -3019,6 +3115,15 @@ index cb3a7ea..0f7c74c 100644
 +	palette = r->kind == SQ_GRUNT ? (r->remaining == 3 ? 8 : 46) : r->kind == SQ_REACT ? 50 : r->kind;
 +	dest = sq_destination(s, helper, r, palette);
 +	if (dest == NONE) return FALSE;
++	if (r->kind == SQ_REACT)
++	{
++		/* Read the blue camouflaged variant from the map, including the
++		   original plain sword for the preceding campaign revision. */
++		squad = sq_def(s, helper, dest);
++		if (!squad) return FALSE;
++		palette = squad->actor_palette_index;
++		if (palette != 5 && palette != 50) return FALSE;
++	}
 +	variant = TAG_BLOCK_GET_ELEMENT(&s->ai_actor_palette, palette, struct tag_reference);
 +	if (variant->index == NONE) return FALSE;
 +	source = TAG_BLOCK_GET_ELEMENT(&s->ai_encounters, r->source, struct encounter_definition);
@@ -3054,7 +3159,7 @@ index cb3a7ea..0f7c74c 100644
 +	{
 +		long prop;
 +		encounter_force_activate(helper);
-+		prop = prop_get_base_by_unit_index(actor_index, player_unit, TRUE, FALSE);
++		prop = prop_get_base_by_unit_index(actor_index, player_unit, TRUE, TRUE);
 +		if (prop != NONE) actor_handle_unit_effect(actor_index, prop, _ai_unit_effect_magic_sight);
 +	}
 +	return TRUE;
@@ -3069,10 +3174,12 @@ index cb3a7ea..0f7c74c 100644
 +	struct actor_datum *a;
 +	short i, live = 0, sector;
 +	long player_index, now;
-+	if (!sq_inflight) return;
++	if (!sq_inflight && sq_tick == NONE) return;
 +	now = game_time_get();
-+	if (now < sq_tick || !(s = sq_scenario())) { sq_reset(); return; }
++	if (now < sq_tick) sq_rewind(now);
 +	sq_tick = now;
++	if (!sq_inflight) return;
++	if (!(s = sq_scenario())) { sq_reset(); return; }
 +	if (now % 4 || cinematic_in_progress() || actor_data->actual_count >= MAXIMUM_ACTORS - 24) return;
 +	player_index = local_player_get_player_index(0);
 +	if (player_index == NONE || !(p = player_try_and_get(player_index)) || p->unit_index == NONE) return;
@@ -3103,7 +3210,7 @@ index cb3a7ea..0f7c74c 100644
 +		}
 +		else
 +		{
-+			if (++r->tries >= 24) { r->remaining = 0; --sq_inflight; }
++			if (++r->tries >= (r->kind == SQ_GRUNT ? 24 : 40)) { r->remaining = 0; --sq_inflight; }
 +			r->ready = now + 15;
 +		}
 +		break;
@@ -3114,7 +3221,7 @@ index cb3a7ea..0f7c74c 100644
  void actors_initialize(
  	void)
  {
-@@ -588,6 +869,7 @@ void actors_dispose(
+@@ -588,6 +939,7 @@ void actors_dispose(
  void actors_initialize_for_new_map(
  	void)
  {
@@ -3122,23 +3229,40 @@ index cb3a7ea..0f7c74c 100644
  	data_make_valid(actor_data);
  	data_make_valid(swarm_data);
  	data_make_valid(swarm_component_data);
-@@ -2843,6 +3125,7 @@ long actor_place(
+@@ -2843,6 +3195,7 @@ long actor_place(
  		}
  		else
  		{
-+			sq_origin(encounter_index, squad_index, starting_location, upgrade_major);
++			sq_origin(actor_index, unit_index, encounter_index, squad_index, starting_location, upgrade_major);
  			actor_verify_activation(actor_index);
  		}
  
-@@ -3412,6 +3695,7 @@ void actor_died(
+@@ -3387,6 +3740,16 @@ void actor_died(
+ 					weapon_loaded_lower_bound,
+ 					weapon_loaded_upper_bound);
+ 
++				/* In the C40 campaign black bombers use grenades while
++				   alive. Salvage their ordinary plasma pistol occasionally.
++				   Reuse this death's roll without advancing the AI RNG. */
++				if (grenade_roll < 0.40f)
++				{
++					struct scenario *s = sq_scenario();
++					if (s && actor->meta.variant_definition_index ==
++						TAG_BLOCK_GET_ELEMENT(&s->ai_actor_palette, 46, struct tag_reference)->index)
++						amount = 0.70f;
++				}
+ 				weapon_set_current_amount(weapon_index, amount);
+ 			}
+ 
+@@ -3412,6 +3775,7 @@ void actor_died(
  		}
  	}
  
-+	sq_death(actor, unit);
++	sq_death(actor_index, actor, unit);
  	actor_delete(actor_index, TRUE);
  	if (encounter_index != NONE)
  	{
-@@ -4153,6 +4437,9 @@ static void actor_unit_control(
+@@ -4153,6 +4517,9 @@ static void actor_unit_control(
  	control_data.grenade_index = NONE;
  	control_data.zoom_level = NONE;
  
@@ -3148,7 +3272,7 @@ index cb3a7ea..0f7c74c 100644
  	if (!actor->state.flying)
  	{
  		match_vassert(
-@@ -4276,6 +4563,7 @@ void actors_update(
+@@ -4276,6 +4643,7 @@ void actors_update(
  	struct actor_iterator iterator;
  	struct actor_datum *actor;
  
@@ -3156,7 +3280,7 @@ index cb3a7ea..0f7c74c 100644
  	ai_globals->last_highest_service_timer = ai_globals->current_highest_service_timer;
  	ai_globals->current_highest_service_timer = 0;
  	ai_globals->time_given_this_frame = FALSE;
-@@ -4294,6 +4582,8 @@ void actors_update(
+@@ -4294,6 +4662,8 @@ void actors_update(
  		else if (actor->state.mode > _actor_mode_braindead)
  		{
  			actor_update(iterator.index);
@@ -3412,6 +3536,59 @@ index c1068fc..99dcf87 100644
  		if (trigger_index==0 && weapon->weapon.alternate_shots_loaded>0)
  		{
  			struct weapon_trigger_definition *secondary_trigger_definition= TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, 1, struct weapon_trigger_definition);
+diff --git a/source/render/render_objects.c b/source/render/render_objects.c
+index 770b13d..ec3f8b9 100644
+--- a/source/render/render_objects.c
++++ b/source/render/render_objects.c
+@@ -84,6 +84,9 @@ symbols in this file:
+ /* ---------- headers */
+ 
+ #include "cseries.h"
++#include "scenario/scenario.h"
++#include "scenario/scenario_definitions.h"
++#include <string.h>
+ #include "cseries/errors.h"
+ #include "cseries/profile.h"
+ #include "memory/data.h"
+@@ -694,6 +697,27 @@ void render_object_model_detail(long object_index, struct model const *model, sh
+ 	*rules = model_detail_rules(model, &object->object.bounding_sphere_center, object->object.bounding_sphere_radius);
+ }
+ 
++/* The sword is a separate child draw. Only its local effect copy
++   should lose camouflage; leave the holder and siblings untouched. */
++static boolean c40_visible_energy_blade(struct object_datum const *object)
++{
++	struct scenario const *s;
++	struct object_datum const *owner;
++	const char *item, *body;
++	if (object->object.type != _object_type_weapon ||
++		object->object.parent_object_index == NONE) return FALSE;
++	s = global_scenario_get();
++	if (!s || s->ai_actor_palette.count != 52 || s->ai_encounters.count != 80 ||
++		s->structure_bsp_references.count != 13) return FALSE;
++	item = tag_name_strip_path(tag_get_name(object->definition_index));
++	if (!item || (strcmp(item, "energy sword") && strcmp(item, "gold sword"))) return FALSE;
++	owner = object_get(object->object.parent_object_index);
++	if (!owner || owner->object.type != _object_type_biped) return FALSE;
++	body = tag_name_strip_path(tag_get_name(owner->definition_index));
++	return body && (!strcmp(body, "elite") || !strcmp(body, "elite special") ||
++		!strcmp(body, "elite gold"));
++}
++
+ static void render_object_list(
+ 	struct object_render_data *data,
+ 	struct render_model_effect const *parent_model_effect,
+@@ -732,7 +756,9 @@ static void render_object_list(
+ 				model_effect = *parent_model_effect;
+ 
+ 				/* a modifier effect is not inherited by an object's children */
+-				if (parent_model_effect->type == _render_model_effect_type_modifier)
++				if (parent_model_effect->type == _render_model_effect_type_modifier ||
++					(parent_model_effect->type == _render_model_effect_type_active_camouflage &&
++					 c40_visible_energy_blade(object)))
+ 				{
+ 					model_effect.type = _render_model_effect_type_none;
+ 					model_effect.modifier_shader = NULL;
 diff --git a/source/saved games/game_state.c b/source/saved games/game_state.c
 index 1095541..767cd0f 100644
 --- a/source/saved games/game_state.c	
@@ -3434,6 +3611,43 @@ index 1095541..767cd0f 100644
  	for (i =NUMBEROF(before_load_procs); i>0; i--, proc++)
  	{
  		(*proc)();
+diff --git a/source/units/bipeds.c b/source/units/bipeds.c
+index 11e4e15..5a060d9 100644
+--- a/source/units/bipeds.c
++++ b/source/units/bipeds.c
+@@ -235,6 +235,7 @@ symbols in this file:
+ 
+ #define REAL_MATH_EXTERNAL_REAL_RANDOM_RANGE
+ #include "cseries.h"
++#include <string.h>
+ #include "ai/ai_communication.h"
+ #include "ai/ai_debug.h"
+ #include "ai/ai.h"
+@@ -3651,6 +3652,24 @@ static void biped_update_moving(
+ 
+ 					physics.movement_desired.i = frame_info->dx;
+ 					dy = frame_info->dy;
++					/* Keep the campaign's two gait adjustments without
++					   duplicating entire animation graphs on mobile.
++					   Older maps already scale their private clips. */
++					if (strstr(animation_definition->name, " move-"))
++					{
++						const char *unit_name = tag_name_strip_path(tag_get_name(biped->definition_index));
++						const char *graph = tag_name_strip_path(tag_get_name(biped->object.animation.animation_graph_index));
++						if (unit_name && graph && !strcmp(unit_name, "ice runner") && !strcmp(graph, "jackal"))
++						{
++							physics.movement_desired.i *= 1.62f;
++							dy *= 1.62f;
++						}
++						else if (unit_name && graph && !strcmp(unit_name, "ice colossus") && !strcmp(graph, "hunter"))
++						{
++							physics.movement_desired.i *= 0.39f;
++							dy *= 0.39f;
++						}
++					}
+ 				}
+ 				break;
+ 
 diff --git a/source/units/units.c b/source/units/units.c
 index b415522..49d56fa 100644
 --- a/source/units/units.c
