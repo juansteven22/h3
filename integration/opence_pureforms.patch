@@ -2849,7 +2849,7 @@ index 4f720c4..e9a4842 100644
  		{
  			real magnitude = square_root(magnitude_squared);
 diff --git a/source/ai/actors.c b/source/ai/actors.c
-index cb3a7ea..3286bbc 100644
+index cb3a7ea..9e9ed28 100644
 --- a/source/ai/actors.c
 +++ b/source/ai/actors.c
 @@ -280,10 +280,14 @@ symbols in this file:
@@ -3237,14 +3237,51 @@ index cb3a7ea..3286bbc 100644
  			actor_verify_activation(actor_index);
  		}
  
-@@ -3387,6 +3740,16 @@ void actor_died(
+@@ -3364,6 +3717,36 @@ void actor_died(
+ 			actor->meta.unit_index,
+ 			unit_get(actor->meta.unit_index)->unit.current_weapon_index);
+ 
++		/* The built-in Sentinel beam has no playable first-person model.
++           Drop the campaign pickup instead, only on a real death. */
++		if (TEST_FLAG(unit->object.damage_flags, _object_dead_bit) && !actor->meta.erase_next_tick)
++		{
++			struct scenario *s = sq_scenario();
++			if (s && s->weapon_palette.count == 10)
++			{
++				short slots[] = {0, 33, 38, 49};
++				short i;
++				for (i = 0; i < 4; ++i)
++				{
++					long beam, pickup;
++					struct object_placement_data drop;
++					if (actor->meta.variant_definition_index !=
++						TAG_BLOCK_GET_ELEMENT(&s->ai_actor_palette, slots[i], struct tag_reference)->index)
++						continue;
++					beam = TAG_BLOCK_GET_ELEMENT(&s->weapon_palette, 6, struct scenario_object_palette_entry)->reference.index;
++					if (beam == NONE || strcmp(tag_name_strip_path(tag_get_name(beam)), "beam pistol"))
++						break;
++					object_placement_data_new(&drop, beam, NONE);
++					object_get_origin(actor->meta.unit_index, &drop.position);
++					drop.position.z += 0.18f;
++					pickup = object_new(&drop);
++					if (pickup != NONE)
++						weapon_set_current_amount(pickup, 0.70f);
++					break;
++				}
++			}
++		}
++
+ 		if (!ai_globals->grenades_enabled ||
+ 			grenade_roll < actor_variant_definition->items.dont_drop_grenades_chance)
+ 		{
+@@ -3387,6 +3770,16 @@ void actor_died(
  					weapon_loaded_lower_bound,
  					weapon_loaded_upper_bound);
  
 +				/* In the C40 campaign black bombers use grenades while
 +				   alive. Salvage their ordinary plasma pistol occasionally.
 +				   Reuse this death's roll without advancing the AI RNG. */
-+				if (grenade_roll < 0.40f)
++				if (grenade_roll < 0.50f)
 +				{
 +					struct scenario *s = sq_scenario();
 +					if (s && actor->meta.variant_definition_index ==
@@ -3254,7 +3291,7 @@ index cb3a7ea..3286bbc 100644
  				weapon_set_current_amount(weapon_index, amount);
  			}
  
-@@ -3412,6 +3775,7 @@ void actor_died(
+@@ -3412,6 +3805,7 @@ void actor_died(
  		}
  	}
  
@@ -3262,7 +3299,7 @@ index cb3a7ea..3286bbc 100644
  	actor_delete(actor_index, TRUE);
  	if (encounter_index != NONE)
  	{
-@@ -4153,6 +4517,9 @@ static void actor_unit_control(
+@@ -4153,6 +4547,9 @@ static void actor_unit_control(
  	control_data.grenade_index = NONE;
  	control_data.zoom_level = NONE;
  
@@ -3272,7 +3309,7 @@ index cb3a7ea..3286bbc 100644
  	if (!actor->state.flying)
  	{
  		match_vassert(
-@@ -4276,6 +4643,7 @@ void actors_update(
+@@ -4276,6 +4673,7 @@ void actors_update(
  	struct actor_iterator iterator;
  	struct actor_datum *actor;
  
@@ -3280,7 +3317,7 @@ index cb3a7ea..3286bbc 100644
  	ai_globals->last_highest_service_timer = ai_globals->current_highest_service_timer;
  	ai_globals->current_highest_service_timer = 0;
  	ai_globals->time_given_this_frame = FALSE;
-@@ -4294,6 +4662,8 @@ void actors_update(
+@@ -4294,6 +4692,8 @@ void actors_update(
  		else if (actor->state.mode > _actor_mode_braindead)
  		{
  			actor_update(iterator.index);
